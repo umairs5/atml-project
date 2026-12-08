@@ -1,0 +1,51 @@
+# Phase 1A: 50-Question GSM8K Smoke Test Configuration
+# Target environment: Google Colab L4 GPU (24 GB VRAM, BF16) + Google Drive checkpointing
+
+experiment:
+  name: "gsm8k_smoke_50"
+  seed: 42
+
+model:
+  name: "ByteDance/Ouro-1.4B"
+  dtype: "bfloat16"            # BF16 on L4 GPU; falls back to float32 on CPU
+  device_map: "auto"
+  trust_remote_code: true
+  disable_early_exit: true     # Sets early_exit_threshold=1.0 so all k steps always run
+
+dataset:
+  name: "gsm8k"                # Supported: "gsm8k", "math500"
+  hf_path: "openai/gsm8k"
+  hf_config: "main"
+  split: "test"
+  num_questions: 50            # Phase 1A smoke test size
+  start_index: 0
+
+prompting:
+  # "few_shot" is recommended for base ByteDance/Ouro-1.4B.
+  # "chat" uses tokenizer.apply_chat_template (useful if switching to Ouro-1.4B-Thinking).
+  mode: "few_shot"
+  num_few_shot: 4
+  stop_strings:
+    - "\n\nQuestion:"
+    - "\nQuestion:"
+    - "<|im_end|>"
+    - "<|endoftext|>"
+
+inference:
+  depths: [1, 2, 3, 4, 5, 6, 7, 8]
+  batch_size: 8                # Safe for L4 24GB at k=8 with UniversalTransformerCache
+  extraction_batch_size: 8     # Batch size for no-cache hidden-state forward pass
+  max_new_tokens: 384          # Generous budget for GSM8K CoT + #### answer
+  do_sample: false             # Greedy decoding for deterministic depth comparisons
+
+features:
+  temporal_window_w: 4         # Depth window w for temporal SVD: [Δz_{k-w+1}, ..., Δz_k]
+  token_window_m: 16           # Last m content-predicting tokens for token SVD & aggregation
+  eps: 1.0e-8
+
+checkpointing:
+  # Override via CLI --output-dir on Colab (e.g. /content/drive/MyDrive/ATML_Ouro/smoke_test)
+  output_dir: "outputs/smoke_test_gsm8k_50"
+  checkpoint_every: 50         # Write .parquet + .jsonl checkpoint every 50 questions
+  save_generations_jsonl: true # Saves text + extracted answers for qualitative inspection
+  resume: true                 # Skip already-completed chunks on Colab reconnect

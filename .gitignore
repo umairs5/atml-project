@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Outputs, checkpoints, and caches (keep Drive/local artifacts out of git)
+outputs/
+checkpoints/
+*.parquet
+*.jsonl
+*.pt
+*.bin
+
+# Large reference PDFs (keep repo lightweight for fast Colab cloning)
+Papers/
+
+# Notebooks checkpoints
+.ipynb_checkpoints/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
