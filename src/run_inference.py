@@ -24,11 +24,15 @@ import argparse
 import gc
 import json
 import logging
+import os
 import random
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# Mitigate CUDA allocator fragmentation from UniversalTransformerCache torch.cat growth
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 # Allow running directly as `python src/run_inference.py`
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -83,6 +87,31 @@ GSM8K_FEW_SHOT_EXEMPLARS: List[Tuple[str, str]] = [
         "How many lollipops did Jason give to Denny?",
         "Jason started with 20 lollipops. Then he had 12 after giving some to Denny. "
         "So he gave Denny 20 - 12 = 8.\n#### 8",
+    ),
+]
+
+# Concise 4-Shot MATH-500 CoT Exemplars (clean `\boxed{...}` format for base LMs)
+MATH500_FEW_SHOT_EXEMPLARS: List[Tuple[str, str]] = [
+    (
+        "Find the value of $x$ such that $3x + 7 = 22$.",
+        "Subtract $7$ from both sides to get $3x = 15$. Dividing by $3$ gives $x = 5$.\n"
+        "The final answer is $\\boxed{5}$.",
+    ),
+    (
+        "Simplify $\\frac{3}{4} + \\frac{5}{6}$ as a common fraction.",
+        "The least common denominator of $4$ and $6$ is $12$. "
+        "We have $\\frac{3}{4} + \\frac{5}{6} = \\frac{9}{12} + \\frac{10}{12} = \\frac{19}{12}$.\n"
+        "The final answer is $\\boxed{\\frac{19}{12}}$.",
+    ),
+    (
+        "What is the area of a right triangle with legs of length $6$ and $8$?",
+        "The area of a right triangle is $\\frac{1}{2} \\times \\text{base} \\times \\text{height} = \\frac{1}{2} \\times 6 \\times 8 = 24$.\n"
+        "The final answer is $\\boxed{24}$.",
+    ),
+    (
+        "If $f(x) = 2x^2 - 3$, what is $f(4)$?",
+        "Substituting $x = 4$, we get $f(4) = 2(4^2) - 3 = 2(16) - 3 = 32 - 3 = 29$.\n"
+        "The final answer is $\\boxed{29}$.",
     ),
 ]
 
@@ -183,6 +212,12 @@ def build_prompt(
         exemplars = GSM8K_FEW_SHOT_EXEMPLARS[: max(0, int(num_few_shot))]
         blocks = [f"Question: {q}\nAnswer: {a}" for q, a in exemplars]
         blocks.append(f"Question: {question}\nAnswer:")
+        return "\n\n".join(blocks)
+
+    exemplars = MATH500_FEW_SHOT_EXEMPLARS[: max(0, int(num_few_shot))]
+    if exemplars:
+        blocks = [f"Problem: {p}\nSolution: {s}" for p, s in exemplars]
+        blocks.append(f"Problem: {question}\nSolution:")
         return "\n\n".join(blocks)
 
     return (
@@ -292,22 +327,46 @@ def _generate_batch(
     return prompt_token_lists, truncated_texts
 
 
+def resolve_batch_size_for_depth(
+    k: int,
+    base_batch_size: int,
+    high_depth_k_threshold: int = 6,
+    high_depth_batch_size: Optional[int] = None,
+) -> int:
+    """Select VRAM-safe batch size for depth k (avoids KV-cache fragmentation at high k)."""
+    if k >= high_depth_k_threshold:
+        if high_depth_batch_size is not None:
+            return max(1, min(int(base_batch_size), int(high_depth_batch_size)))
+        return max(1, int(base_batch_size) // 2)
+    return max(1, int(base_batch_size))
+
+
 def run_chunk(
     model: torch.nn.Module,
     tokenizer: Any,
     arch_info: OuroArchitectureInfo,
     chunk_questions: Sequence[Dict[str, str]],
     cfg: Dict[str, Any],
+    chunk_idx: int = 0,
+    chunks_dir: Optional[Path] = None,
+    resume: bool = True,
 ) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
-    """Run all depths k in cfg['inference']['depths'] on a chunk of questions."""
+    """Run all depths k in cfg['inference']['depths'] on a chunk of questions.
+
+    If `chunks_dir` is provided, each depth k is checkpointed immediately to
+    `chunk_{chunk_idx:04d}_k{k}.parquet` so disconnects mid-chunk never lose
+    completed depths.
+    """
     inf_cfg = cfg["inference"]
     feat_cfg = cfg["features"]
     prompt_cfg = cfg["prompting"]
     model_cfg = cfg["model"]
 
     depths: List[int] = [int(k) for k in inf_cfg["depths"]]
-    batch_size: int = int(inf_cfg["batch_size"])
-    ext_batch_size: int = int(inf_cfg.get("extraction_batch_size", batch_size))
+    base_batch_size: int = int(inf_cfg["batch_size"])
+    base_ext_batch_size: int = int(inf_cfg.get("extraction_batch_size", base_batch_size))
+    high_k_thresh: int = int(inf_cfg.get("high_depth_k_threshold", 6))
+    high_k_bs: Optional[int] = inf_cfg.get("high_depth_batch_size")
     max_new_tokens: int = int(inf_cfg["max_new_tokens"])
     do_sample: bool = bool(inf_cfg.get("do_sample", False))
     disable_early_exit: bool = bool(model_cfg.get("disable_early_exit", True))
@@ -319,6 +378,7 @@ def run_chunk(
     prompt_mode: str = prompt_cfg.get("mode", "few_shot")
     num_few_shot: int = int(prompt_cfg.get("num_few_shot", 4))
     stop_strings: List[str] = list(prompt_cfg.get("stop_strings", []))
+    save_jsonl: bool = bool(cfg.get("checkpointing", {}).get("save_generations_jsonl", True))
 
     prompts = [
         build_prompt(
@@ -332,11 +392,37 @@ def run_chunk(
     ]
 
     device = next(model.parameters()).device
-    per_depth_rows: List[Dict[str, Any]] = []
+    per_depth_dfs: List[pd.DataFrame] = []
     generation_logs: List[Dict[str, Any]] = []
 
     for k in depths:
+        depth_pq = (
+            chunks_dir / f"chunk_{chunk_idx:04d}_k{k}.parquet"
+            if chunks_dir is not None
+            else None
+        )
+        depth_jl = (
+            chunks_dir / f"chunk_{chunk_idx:04d}_k{k}.jsonl"
+            if chunks_dir is not None
+            else None
+        )
+
+        if resume and depth_pq is not None and depth_pq.exists():
+            cached_df = pd.read_parquet(depth_pq)
+            if len(cached_df) == len(chunk_questions):
+                logger.info("  Depth k=%d already checkpointed at %s; resuming.", k, depth_pq)
+                per_depth_dfs.append(cached_df)
+                if depth_jl is not None and depth_jl.exists():
+                    with open(depth_jl, "r", encoding="utf-8") as f:
+                        for line in f:
+                            if line.strip():
+                                generation_logs.append(json.loads(line))
+                continue
+
         t0 = time.time()
+        batch_size = resolve_batch_size_for_depth(k, base_batch_size, high_k_thresh, high_k_bs)
+        ext_batch_size = resolve_batch_size_for_depth(k, base_ext_batch_size, high_k_thresh, high_k_bs)
+
         set_recurrent_depth(
             model,
             k=k,
@@ -359,6 +445,8 @@ def run_chunk(
             )
             all_prompt_toks.extend(p_toks)
             all_gen_texts.extend(g_texts)
+            if k >= 5 and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         # Step 2: Grade generations & prepare full [prompt, gen_content] sequences
         grades = []
@@ -372,6 +460,8 @@ def run_chunk(
             full_token_seqs.append(p_toks + g_toks)
 
         # Step 3: Batched no-cache forward pass at depth k & inline scalar feature extraction
+        depth_rows: List[Dict[str, Any]] = []
+        depth_gen_logs: List[Dict[str, Any]] = []
         for start in range(0, len(chunk_questions), ext_batch_size):
             end = min(len(chunk_questions), start + ext_batch_size)
             sub_seqs = full_token_seqs[start:end]
@@ -382,17 +472,10 @@ def run_chunk(
             )
             seq_total_len = ext_ids.shape[1]
 
-            # Build per-item span slices covering the last m_tok content-predicting positions
             span_slices: List[Tuple[int, int]] = []
-            for local_i, pad_n in enumerate(pad_lens):
-                # Real tokens occupy [pad_n, seq_total_len - 1]
-                # Content-predicting positions exclude the very last token (which predicts EOS)
-                # whenever the sequence has at least 2 real tokens.
+            for pad_n in pad_lens:
                 valid_len = seq_total_len - pad_n
-                if valid_len >= 2:
-                    s_end = seq_total_len - 1
-                else:
-                    s_end = seq_total_len
+                s_end = seq_total_len - 1 if valid_len >= 2 else seq_total_len
                 s_start = max(pad_n, s_end - m_tok)
                 span_slices.append((s_start, s_end))
 
@@ -429,7 +512,6 @@ def run_chunk(
                     "y_k": int(grade.correct),
                 }
                 row.update(feats)
-                # Auxiliary metadata (kept separate from core feature groups)
                 row["gen_len_k"] = int(gen_token_lens[idx])
                 row["extraction_method_k"] = grade.extraction_method
                 row["pred_answer_k"] = grade.pred_answer
@@ -440,9 +522,9 @@ def run_chunk(
                     else float("nan")
                 )
                 row["state_source"] = item_states.state_source
-                per_depth_rows.append(row)
+                depth_rows.append(row)
 
-                generation_logs.append(
+                depth_gen_logs.append(
                     {
                         "question_id": q["question_id"],
                         "dataset": q["dataset"],
@@ -457,6 +539,19 @@ def run_chunk(
                 )
 
             del ext_ids, ext_mask, extracted_batch
+            if k >= 5 and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        depth_df = pd.DataFrame(depth_rows)
+        per_depth_dfs.append(depth_df)
+        generation_logs.extend(depth_gen_logs)
+
+        if depth_pq is not None:
+            depth_df.to_parquet(depth_pq, index=False)
+        if save_jsonl and depth_jl is not None:
+            with open(depth_jl, "w", encoding="utf-8") as f:
+                for rec in depth_gen_logs:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -464,9 +559,10 @@ def run_chunk(
         acc_k = float(np.mean([g.correct for g in grades])) if grades else 0.0
         elapsed = time.time() - t0
         logger.info(
-            "  Depth k=%d finished | n=%d | acc=%.1f%% (%d/%d) | %.1fs",
+            "  Depth k=%d finished | n=%d | bs=%d | acc=%.1f%% (%d/%d) | %.1fs",
             k,
             len(grades),
+            batch_size,
             100.0 * acc_k,
             sum(g.correct for g in grades),
             len(grades),
@@ -474,7 +570,7 @@ def run_chunk(
         )
 
     gc.collect()
-    return pd.DataFrame(per_depth_rows), generation_logs
+    return pd.concat(per_depth_dfs, ignore_index=True), generation_logs
 
 
 def build_transitions_dataframe(per_depth_df: pd.DataFrame) -> pd.DataFrame:
@@ -616,6 +712,8 @@ def run_pipeline(
     num_questions_override: Optional[int] = None,
     dtype_override: Optional[str] = None,
     batch_size_override: Optional[int] = None,
+    start_chunk: int = 0,
+    max_chunks: Optional[int] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
     """Execute the full chunked, checkpointed inference & feature extraction pipeline."""
     set_seed(int(cfg["experiment"].get("seed", 42)))
@@ -652,10 +750,10 @@ def run_pipeline(
         trust_remote_code=bool(model_cfg.get("trust_remote_code", True)),
     )
 
-    chunk_per_depth_paths: List[Path] = []
     num_chunks = (len(questions) + checkpoint_every - 1) // checkpoint_every
+    end_chunk = num_chunks if max_chunks is None else min(num_chunks, start_chunk + int(max_chunks))
 
-    for chunk_idx in tqdm(range(num_chunks), desc="Chunks"):
+    for chunk_idx in tqdm(range(start_chunk, end_chunk), desc="Chunks"):
         c_start = chunk_idx * checkpoint_every
         c_end = min(len(questions), c_start + checkpoint_every)
         chunk_qs = questions[c_start:c_end]
@@ -663,7 +761,6 @@ def run_pipeline(
         per_depth_ckpt = chunks_dir / f"per_depth_chunk_{chunk_idx:04d}.parquet"
         trans_ckpt = chunks_dir / f"transitions_chunk_{chunk_idx:04d}.parquet"
         gen_jsonl_ckpt = chunks_dir / f"generations_chunk_{chunk_idx:04d}.jsonl"
-        chunk_per_depth_paths.append(per_depth_ckpt)
 
         if resume and per_depth_ckpt.exists() and trans_ckpt.exists():
             logger.info(
@@ -690,10 +787,13 @@ def run_pipeline(
             arch_info=arch_info,
             chunk_questions=chunk_qs,
             cfg=cfg,
+            chunk_idx=chunk_idx,
+            chunks_dir=chunks_dir,
+            resume=resume,
         )
         chunk_trans_df = build_transitions_dataframe(chunk_df)
 
-        # Atomic-style checkpoint write
+        # Write consolidated chunk checkpoint & clean up per-depth staging files
         chunk_df.to_parquet(per_depth_ckpt, index=False)
         chunk_trans_df.to_parquet(trans_ckpt, index=False)
         if save_jsonl:
@@ -701,11 +801,23 @@ def run_pipeline(
                 for rec in chunk_gen_logs:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+        for k in cfg["inference"]["depths"]:
+            for staging in (
+                chunks_dir / f"chunk_{chunk_idx:04d}_k{int(k)}.parquet",
+                chunks_dir / f"chunk_{chunk_idx:04d}_k{int(k)}.jsonl",
+            ):
+                if staging.exists():
+                    staging.unlink()
+
         logger.info("Checkpointed chunk %d to %s", chunk_idx, per_depth_ckpt)
 
-    # Merge all chunks into final artifacts
+    # Merge all completed chunks present in chunks_dir into final artifacts
+    completed_paths = sorted(chunks_dir.glob("per_depth_chunk_*.parquet"))
+    if not completed_paths:
+        raise RuntimeError(f"No completed chunk checkpoints found in {chunks_dir}")
+
     per_depth_df = pd.concat(
-        [pd.read_parquet(p) for p in chunk_per_depth_paths],
+        [pd.read_parquet(p) for p in completed_paths],
         ignore_index=True,
     )
     transitions_df = build_transitions_dataframe(per_depth_df)
@@ -723,8 +835,15 @@ def run_pipeline(
     with open(output_dir / "summary_tables.txt", "w", encoding="utf-8") as f:
         f.write(table_str + "\n")
 
-    logger.info("Saved final per-depth table : %s (%d rows)", final_per_depth_path, len(per_depth_df))
-    logger.info("Saved final transition table: %s (%d rows)", final_transitions_path, len(transitions_df))
+    logger.info(
+        "Merged %d/%d chunks -> %s (%d rows) & %s (%d rows)",
+        len(completed_paths),
+        num_chunks,
+        final_per_depth_path,
+        len(per_depth_df),
+        final_transitions_path,
+        len(transitions_df),
+    )
     return per_depth_df, transitions_df, summary_dict
 
 
@@ -762,6 +881,18 @@ def main() -> None:
         default=None,
         help="Override generation & extraction batch size (e.g., 4 for T4 15GB, 8 for L4 24GB).",
     )
+    parser.add_argument(
+        "--start-chunk",
+        type=int,
+        default=0,
+        help="Chunk index to start from (0-based, useful for multi-session Colab runs).",
+    )
+    parser.add_argument(
+        "--max-chunks",
+        type=int,
+        default=None,
+        help="Maximum number of 50-question chunks to process in this invocation.",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -771,6 +902,8 @@ def main() -> None:
         num_questions_override=args.num_questions,
         dtype_override=args.dtype,
         batch_size_override=args.batch_size,
+        start_chunk=args.start_chunk,
+        max_chunks=args.max_chunks,
     )
 
 

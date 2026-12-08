@@ -1,0 +1,51 @@
+# Phase 1B (OOD Transfer Benchmark): MATH-500 Extraction
+# Target environment: Google Colab L4 GPU (24 GB VRAM, BF16) + Google Drive checkpointing
+
+experiment:
+  name: "math500_k1to8"
+  seed: 42
+
+model:
+  name: "ByteDance/Ouro-1.4B"
+  dtype: "auto"                # BF16 on L4/A100, FP16 on T4
+  device_map: "auto"
+  trust_remote_code: true
+  disable_early_exit: true     # Fixed recurrent depth k (early_exit_threshold=1.0)
+
+dataset:
+  name: "math500"
+  hf_path: "HuggingFaceH4/MATH-500"
+  hf_config: null
+  split: "test"
+  num_questions: 500
+  start_index: 0
+
+prompting:
+  mode: "few_shot"
+  num_few_shot: 4
+  stop_strings:
+    - "\n\nProblem:"
+    - "\nProblem:"
+    - "\n\n**Problem"
+    - "<|im_end|>"
+    - "<|endoftext|>"
+
+inference:
+  depths: [1, 2, 3, 4, 5, 6, 7, 8]
+  batch_size: 8                # Used for k = 1..5 on L4 24GB
+  extraction_batch_size: 8
+  high_depth_k_threshold: 6    # Switch to smaller batch size at k >= 6 to prevent KV fragmentation
+  high_depth_batch_size: 4
+  max_new_tokens: 448          # Competition math requires slightly longer CoT than GSM8K
+  do_sample: false
+
+features:
+  temporal_window_w: 4         # [Δz_{k-w+1}, ..., Δz_k]
+  token_window_m: 16           # Last m=16 content-predicting tokens
+  eps: 1.0e-8
+
+checkpointing:
+  output_dir: "outputs/phase1b_math500"
+  checkpoint_every: 50         # Consolidates chunk every 50 Qs; also saves per-depth inside each chunk
+  save_generations_jsonl: true
+  resume: true

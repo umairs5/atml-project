@@ -35,8 +35,10 @@ from src.model_hooks import (
     set_recurrent_depth,
 )
 from src.run_inference import (
+    build_prompt,
     build_transitions_dataframe,
     format_summary_tables,
+    resolve_batch_size_for_depth,
     truncate_at_stop_strings,
 )
 
@@ -282,6 +284,16 @@ class TestPhase1A(unittest.TestCase):
         raw = "We add 2 + 2 = 4.\n#### 4\n\nQuestion: Next problem..."
         trunc = truncate_at_stop_strings(raw, ["\n\nQuestion:", "<|im_end|>"])
         self.assertEqual(trunc, "We add 2 + 2 = 4.\n#### 4")
+
+    def test_depth_adaptive_batch_size_and_math500_prompt(self):
+        self.assertEqual(resolve_batch_size_for_depth(k=4, base_batch_size=8, high_depth_k_threshold=6, high_depth_batch_size=4), 8)
+        self.assertEqual(resolve_batch_size_for_depth(k=6, base_batch_size=8, high_depth_k_threshold=6, high_depth_batch_size=4), 4)
+        self.assertEqual(resolve_batch_size_for_depth(k=8, base_batch_size=4, high_depth_k_threshold=6, high_depth_batch_size=4), 4)
+        self.assertEqual(resolve_batch_size_for_depth(k=8, base_batch_size=8, high_depth_k_threshold=6, high_depth_batch_size=None), 4)
+
+        p_math = build_prompt("Solve x^2 = 9.", dataset="math500", tokenizer=SimpleNamespace(chat_template=None), prompt_mode="few_shot", num_few_shot=4)
+        self.assertIn(r"\boxed{", p_math)
+        self.assertTrue(p_math.endswith("Problem: Solve x^2 = 9.\nSolution:"))
 
     def test_universal_cache_runtime_patch(self):
         # Simulate transformers==4.54 DynamicCache read-only @property key_cache / value_cache
