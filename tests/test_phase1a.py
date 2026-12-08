@@ -30,6 +30,7 @@ from src.grading import extract_last_boxed, grade_answer, grade_gsm8k, grade_mat
 from src.model_hooks import (
     discover_ouro_components,
     extract_step_states_and_logits,
+    patch_ouro_universal_cache,
     recurrent_depth,
     set_recurrent_depth,
 )
@@ -65,8 +66,8 @@ class _MockOuroBackbone(nn.Module):
 
         out = SimpleNamespace(last_hidden_state=hidden_states)
         if self.return_native_list:
-            out.hidden_states_list = hidden_states_list
-            out.gate_list = gate_list
+            # Mirror real OuroModel.forward 3-tuple return: (BaseModelOutputWithPast, hidden_states_list, gate_list)
+            return (out, hidden_states_list, gate_list)
         return out
 
 
@@ -281,6 +282,52 @@ class TestPhase1A(unittest.TestCase):
         raw = "We add 2 + 2 = 4.\n#### 4\n\nQuestion: Next problem..."
         trunc = truncate_at_stop_strings(raw, ["\n\nQuestion:", "<|im_end|>"])
         self.assertEqual(trunc, "We add 2 + 2 = 4.\n#### 4")
+
+    def test_universal_cache_runtime_patch(self):
+        # Simulate transformers==4.54 DynamicCache read-only @property key_cache / value_cache
+        class _FakeDynamicCache:
+            @property
+            def key_cache(self):
+                return []
+
+            @property
+            def value_cache(self):
+                return []
+
+        class UniversalTransformerCache(_FakeDynamicCache):
+            def __init__(self, max_cache_size=None):
+                self.key_cache = []
+                self.value_cache = []
+                self.max_cache_size = max_cache_size
+
+            def get_seq_length(self, layer_idx=0):
+                if not self.key_cache or self.key_cache[0] is None:
+                    return 0
+                return self.key_cache[0].shape[-2]
+
+        # Before patch: instantiating raises AttributeError
+        with self.assertRaises(AttributeError):
+            UniversalTransformerCache(32)
+
+        # Register in a synthetic module and patch via model
+        import types
+        fake_mod = types.ModuleType("_fake_ouro_mod_test")
+        fake_mod.UniversalTransformerCache = UniversalTransformerCache
+        sys.modules["_fake_ouro_mod_test"] = fake_mod
+        try:
+            class _FakeModel(nn.Module):
+                pass
+            _FakeModel.__module__ = "_fake_ouro_mod_test"
+            m = _FakeModel()
+            self.assertTrue(patch_ouro_universal_cache(m))
+
+            cache = UniversalTransformerCache(32)
+            self.assertEqual(cache.key_cache, [])
+            cache.key_cache.append(torch.zeros(1, 2, 10, 4))
+            kv_len, kv_off = cache.get_mask_sizes(torch.tensor([10]), layer_idx=0)
+            self.assertEqual((kv_len, kv_off), (11, 0))
+        finally:
+            sys.modules.pop("_fake_ouro_mod_test", None)
 
 
 if __name__ == "__main__":

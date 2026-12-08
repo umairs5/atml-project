@@ -177,7 +177,7 @@ def main() -> None:
         )
 
     if not args.skip_generate:
-        _print_header("5. Verifying Batched Left-Padded generate() Across Depths")
+        _print_header("5. Verifying Batched Left-Padded generate() & KV-Cache Parity")
         for k in args.depths:
             set_recurrent_depth(model, k=k, disable_early_exit=True, arch_info=arch)
             with torch.inference_mode():
@@ -195,6 +195,35 @@ def main() -> None:
             print(f"  [k={k}] gen shape={tuple(gen_out.shape)}")
             print(f"    sample 0: {decoded_0.strip()[:90]!r}")
             print(f"    sample 1: {decoded_1.strip()[:90]!r}")
+
+        # Verify left-padded cached generation matches single unpadded uncached generation
+        check_k = args.depths[min(1, len(args.depths) - 1)]
+        set_recurrent_depth(model, k=check_k, disable_early_exit=True, arch_info=arch)
+        enc_single = tokenizer(prompts[0], return_tensors="pt").to(model.device)
+        with torch.inference_mode():
+            gen_batch = model.generate(
+                **enc,
+                max_new_tokens=16,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+                use_cache=True,
+            )
+            gen_ref = model.generate(
+                **enc_single,
+                max_new_tokens=16,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+                use_cache=False,
+            )
+        batch_toks = gen_batch[0, enc["input_ids"].shape[1] :].tolist()
+        ref_toks = gen_ref[0, enc_single["input_ids"].shape[1] :].tolist()
+        match = batch_toks == ref_toks
+        print(f"\n  KV-cache + left-pad parity check (k={check_k}): EXACT MATCH = {match}")
+        if not match:
+            print(f"    batched+cache  : {tokenizer.decode(batch_toks, skip_special_tokens=True)!r}")
+            print(f"    single+nocache : {tokenizer.decode(ref_toks, skip_special_tokens=True)!r}")
 
     _print_header("Inspection Complete - Ready for Phase 1A Smoke Test")
 

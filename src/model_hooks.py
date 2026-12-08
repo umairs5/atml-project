@@ -15,6 +15,7 @@ Design principles:
 from __future__ import annotations
 
 import logging
+import sys
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -119,6 +120,68 @@ def _resolve_dtype(dtype_name: str, device_is_cuda: bool) -> torch.dtype:
     return mapping[name]
 
 
+def patch_ouro_universal_cache(model: nn.Module) -> bool:
+    """Patch Ouro's UniversalTransformerCache for transformers==4.54.x compatibility.
+
+    In transformers 4.54+, `DynamicCache.key_cache` and `value_cache` became read-only
+    `@property` descriptors without setters, causing `UniversalTransformerCache.__init__`
+    (`self.key_cache = []`) to raise `AttributeError: property 'key_cache' has no setter`.
+    In addition, older revisions of `UniversalTransformerCache` omit `get_mask_sizes()`,
+    which causes `create_causal_mask()` to miscompute KV mask lengths during batched
+    generation when `self.layers` is empty.
+
+    Returns True if a patch was applied.
+    """
+    mod = sys.modules.get(type(model).__module__)
+    if mod is None:
+        return False
+
+    cache_cls = getattr(mod, "UniversalTransformerCache", None)
+    if cache_cls is None:
+        return False
+
+    patched = False
+
+    # 1. Fix read-only key_cache / value_cache inherited from DynamicCache (transformers 4.54+)
+    for attr, backing in (("key_cache", "_ut_key_cache"), ("value_cache", "_ut_value_cache")):
+        descriptor = getattr(cache_cls, attr, None)
+        if isinstance(descriptor, property) and descriptor.fset is None:
+            def _make_prop(backing_name: str):
+                def _getter(self):
+                    if not hasattr(self, backing_name):
+                        setattr(self, backing_name, [])
+                    return getattr(self, backing_name)
+
+                def _setter(self, value):
+                    setattr(self, backing_name, value)
+
+                return property(_getter, _setter)
+
+            setattr(cache_cls, attr, _make_prop(backing))
+            patched = True
+
+    # 2. Ensure get_mask_sizes() uses UniversalTransformerCache.get_seq_length()
+    if "get_mask_sizes" not in cache_cls.__dict__:
+        def _ut_get_mask_sizes(self, cache_position: torch.Tensor, layer_idx: int = 0):
+            # In UniversalTransformerCache, key_cache[layer_idx] may be None on prefill
+            # or unpopulated for current_ut > 0 on the first pass; get_seq_length() returns
+            # the cached sequence length cleanly across layers.
+            cached_len = int(self.get_seq_length())
+            query_len = int(cache_position.shape[0])
+            return cached_len + query_len, 0
+
+        cache_cls.get_mask_sizes = _ut_get_mask_sizes
+        patched = True
+
+    if patched:
+        logger.info(
+            "Applied runtime compatibility patch to %s.UniversalTransformerCache "
+            "(key_cache/value_cache setters + get_mask_sizes).",
+            mod.__name__,
+        )
+    return patched
+
+
 def load_ouro_model(
     model_name: str = "ByteDance/Ouro-1.4B",
     dtype: str = "bfloat16",
@@ -160,6 +223,7 @@ def load_ouro_model(
 
     model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
     model.eval()
+    patch_ouro_universal_cache(model)
 
     arch_info = discover_ouro_components(model)
     set_recurrent_depth(
@@ -355,7 +419,17 @@ def _compute_position_ids(attention_mask: torch.Tensor) -> torch.Tensor:
 
 
 def _extract_native_step_states(backbone_output: Any) -> Optional[List[torch.Tensor]]:
-    """Inspect backbone output defensively for Ouro's native per-step hidden states list."""
+    """Inspect backbone output defensively for Ouro's native per-step hidden states list.
+
+    Supports both:
+      - OuroModel's 3-tuple return: (BaseModelOutputWithPast, hidden_states_list, gate_list)
+      - Dataclass / dict outputs with a `hidden_states_list` (or similar) attribute.
+    """
+    if isinstance(backbone_output, tuple) and len(backbone_output) >= 2:
+        cand = backbone_output[1]
+        if isinstance(cand, (list, tuple)) and len(cand) > 0 and torch.is_tensor(cand[0]):
+            return list(cand)
+
     candidate_attrs = (
         "hidden_states_list",
         "ut_hidden_states",
@@ -371,6 +445,11 @@ def _extract_native_step_states(backbone_output: Any) -> Optional[List[torch.Ten
 
 def _extract_native_gate_list(backbone_output: Any) -> Optional[List[torch.Tensor]]:
     """Inspect backbone output defensively for Ouro's early-exit gate logits."""
+    if isinstance(backbone_output, tuple) and len(backbone_output) >= 3:
+        cand = backbone_output[2]
+        if isinstance(cand, (list, tuple)) and len(cand) > 0 and torch.is_tensor(cand[0]):
+            return list(cand)
+
     for attr in ("gate_list", "early_exit_logits", "exit_gate_logits"):
         val = getattr(backbone_output, attr, None)
         if isinstance(val, (list, tuple)) and len(val) > 0 and torch.is_tensor(val[0]):
