@@ -7,7 +7,7 @@ experiment:
 
 model:
   name: "ByteDance/Ouro-1.4B"
-  dtype: "bfloat16"            # BF16 on L4 GPU; falls back to float32 on CPU
+  dtype: "auto"                # Auto-selects bfloat16 on L4/A100, float16 on T4, float32 on CPU
   device_map: "auto"
   trust_remote_code: true
   disable_early_exit: true     # Sets early_exit_threshold=1.0 so all k steps always run

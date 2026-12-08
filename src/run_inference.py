@@ -614,12 +614,19 @@ def run_pipeline(
     cfg: Dict[str, Any],
     output_dir_override: Optional[str] = None,
     num_questions_override: Optional[int] = None,
+    dtype_override: Optional[str] = None,
+    batch_size_override: Optional[int] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
     """Execute the full chunked, checkpointed inference & feature extraction pipeline."""
     set_seed(int(cfg["experiment"].get("seed", 42)))
 
     if num_questions_override is not None:
         cfg["dataset"]["num_questions"] = int(num_questions_override)
+    if dtype_override is not None:
+        cfg["model"]["dtype"] = dtype_override
+    if batch_size_override is not None:
+        cfg["inference"]["batch_size"] = int(batch_size_override)
+        cfg["inference"]["extraction_batch_size"] = int(batch_size_override)
 
     ckpt_cfg = cfg["checkpointing"]
     output_dir = Path(output_dir_override or ckpt_cfg["output_dir"])
@@ -743,6 +750,18 @@ def main() -> None:
         default=None,
         help="Override number of questions (useful for quick debug runs).",
     )
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        default=None,
+        help="Override model dtype ('auto', 'bfloat16', 'float16', 'float32').",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Override generation & extraction batch size (e.g., 4 for T4 15GB, 8 for L4 24GB).",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -750,6 +769,8 @@ def main() -> None:
         cfg=cfg,
         output_dir_override=args.output_dir,
         num_questions_override=args.num_questions,
+        dtype_override=args.dtype,
+        batch_size_override=args.batch_size,
     )
 
 

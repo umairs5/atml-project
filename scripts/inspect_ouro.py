@@ -42,7 +42,7 @@ def _print_header(title: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Inspect ByteDance/Ouro-1.4B internals & hooks.")
     parser.add_argument("--model-name", type=str, default="ByteDance/Ouro-1.4B")
-    parser.add_argument("--dtype", type=str, default="bfloat16")
+    parser.add_argument("--dtype", type=str, default="auto")
     parser.add_argument("--depths", type=int, nargs="+", default=[1, 4, 8])
     parser.add_argument(
         "--print-source",

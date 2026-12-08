@@ -85,9 +85,27 @@ def check_transformers_version(strict: bool = False) -> str:
 
 def _resolve_dtype(dtype_name: str, device_is_cuda: bool) -> torch.dtype:
     name = dtype_name.lower().strip()
-    if not device_is_cuda and name in {"bfloat16", "bf16", "float16", "fp16"}:
-        logger.warning("CUDA not available; falling back from %s to float32.", dtype_name)
-        return torch.float32
+    if not device_is_cuda:
+        if name in {"auto", "bfloat16", "bf16", "float16", "fp16"}:
+            if name != "auto":
+                logger.warning("CUDA not available; falling back from %s to float32.", dtype_name)
+            return torch.float32
+        if name in {"float32", "fp32"}:
+            return torch.float32
+        raise ValueError(f"Unsupported dtype: {dtype_name!r}")
+
+    bf16_ok = bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+    if name == "auto":
+        chosen = torch.bfloat16 if bf16_ok else torch.float16
+        logger.info("Auto-selected dtype=%s (native bf16 supported=%s).", chosen, bf16_ok)
+        return chosen
+    if name in {"bfloat16", "bf16"} and not bf16_ok:
+        logger.warning(
+            "GPU does not natively support bfloat16 (e.g., Turing T4); "
+            "falling back to float16 for Tensor Core speed and kernel compatibility."
+        )
+        return torch.float16
+
     mapping = {
         "bfloat16": torch.bfloat16,
         "bf16": torch.bfloat16,
