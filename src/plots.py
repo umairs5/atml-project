@@ -262,8 +262,8 @@ def _plot_ablation_panels(
         return
 
     n_panels = len(available_splits)
-    fig_w = 4.6 * n_panels if n_panels <= 2 else 3.55 * n_panels
-    fig, axes = plt.subplots(1, n_panels, figsize=(fig_w, 3.8), sharey=True)
+    fig_w = 4.4 * n_panels if n_panels <= 2 else 3.15 * n_panels
+    fig, axes = plt.subplots(1, n_panels, figsize=(fig_w, 3.65), sharey=True)
     if n_panels == 1:
         axes = [axes]
 
@@ -295,14 +295,14 @@ def _plot_ablation_panels(
 
         max_x = max(v + h for v, h in zip(vals, hi_e))
         for yi, v in enumerate(vals):
-            ax.text(v + hi_e[yi] + 0.007, yi, f"{v:.3f}", va="center", fontsize=7.6)
+            ax.text(v + hi_e[yi] + 0.007, yi, f"{v:.3f}", va="center", fontsize=8.4)
 
         ax.set_yticks(y_pos)
-        ax.set_yticklabels(labels)
+        ax.set_yticklabels(labels, fontsize=8.8)
         ax.invert_yaxis()
-        ax.set_xlabel("AUROC (95% Question-Bootstrap CI)")
-        ax.set_title(title)
-        ax.set_xlim(0.42, min(0.95, max(0.68, max_x + 0.065)))
+        ax.set_xlabel("AUROC (95% Question-Bootstrap CI)", fontsize=8.8)
+        ax.set_title(title, fontsize=9.6)
+        ax.set_xlim(0.42, min(0.95, max(0.68, max_x + 0.070)))
 
     _save_fig(fig, out_dir, stem)
 
@@ -355,7 +355,7 @@ def plot_roc_pr_calibration(
     ]
     y = oof_df["is_harmful"].to_numpy(dtype=int)
 
-    fig, axes = plt.subplots(1, 3, figsize=(10.6, 3.3))
+    fig, axes = plt.subplots(1, 3, figsize=(9.6, 3.1))
     ax_roc, ax_pr, ax_cal = axes
 
     max_obs_cal = 0.22
@@ -410,7 +410,7 @@ def plot_roc_pr_calibration(
     ax_cal.set_xlabel("Mean Predicted Probability")
     ax_cal.set_ylabel("Observed Harmful Frequency")
     ax_cal.set_title("(c) Calibration (Quantile Bins)")
-    ax_cal.legend(loc="upper left", fontsize=7.0)
+    ax_cal.legend(loc="lower right", fontsize=7.2)
 
     fig.suptitle(split_label, y=1.03, fontsize=10.5, fontweight="bold")
     _save_fig(fig, out_dir, stem)
@@ -490,17 +490,25 @@ def plot_controller_pareto(
             label=r"Fixed depth ($k=2\dots 8$)",
             zorder=4,
         )
+        k_offsets = {
+            2: (-6, -12),
+            3: (0, 8),
+            4: (7, 8),
+            5: (-7, -12),
+            6: (7, 8),
+            7: (4, 8),
+            8: (0, 8),
+        }
         for _, r in fixed_sub.iterrows():
             k_int = int(r["k"])
-            # Place k=7,8 labels above point to avoid clipping near bottom axis / legend
-            y_off = 7 if k_int in (7, 8) else -11
+            dx, dy = k_offsets.get(k_int, (0, 8))
             ax.annotate(
                 rf"$k={k_int}$",
                 (r["k"], 100.0 * r["y_k"]),
                 textcoords="offset points",
-                xytext=(0, y_off),
+                xytext=(dx, dy),
                 ha="center",
-                fontsize=7.6,
+                fontsize=7.8,
                 color="#333333",
             )
 
