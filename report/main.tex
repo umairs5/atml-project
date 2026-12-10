@@ -183,8 +183,8 @@ From per-step next-token distributions $p_{k,t}$ and $p_{k-1,t}$: top-1 confiden
 Given a 2D update matrix $U \in \mathbb{R}^{r \times d}$ with singular values $\sigma_1 \ge \dots \ge \sigma_{\min(r,d)} \ge 0$, we define normalized variance shares (eigenvalues of $U U^\top / \|U\|_F^2$):
 \begin{equation}
   \pi_i = \frac{\sigma_i^2}{\sum_j \sigma_j^2},\;\;
-  H_{\mathrm{spec}}(U) = -\sum_{\pi_i > 0} \pi_i \log \pi_i,\;\;
-  \mathrm{erank}(U) = \exp(H_{\mathrm{spec}}(U)),\;\;
+  H_{\mathrm{spec}}(U) = -\!\sum_{\pi_i > 0} \pi_i \log \pi_i,\;\;
+  \mathrm{erank}(U) = e^{H_{\mathrm{spec}}(U)},\;\;
   \rho_1(U) = \pi_1.
 \end{equation}
 This variance-normalized effective rank parallels the $\ell_1$-normalized effective rank of \citet{roy2007effective}, lying in $[1, \min(r,d)]$ and measuring whether latent updates concentrate along a single dominant direction ($\rho_1 \to 1$, $\mathrm{erank} \to 1$) or diffuse across multiple orthogonal directions ($\mathrm{erank} \to r$). We evaluate $(H_{\mathrm{spec}}, \mathrm{erank}, \rho_1)$ on two complementary update matrices:
