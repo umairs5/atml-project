@@ -1,0 +1,506 @@
+\documentclass{article}
+
+% NeurIPS 2025 preprint style (change [preprint] to [final] if needed)
+\usepackage[preprint]{neurips_2025}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{multirow}
+\usepackage{colortbl}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\definecolor{RowShade}{HTML}{F2F5F9}
+\definecolor{AccentBlue}{HTML}{0072B2}
+\definecolor{AccentOrange}{HTML}{D55E00}
+\definecolor{AccentGreen}{HTML}{009E73}
+\definecolor{AccentPurple}{HTML}{CC79A7}
+\definecolor{SoftBlue}{HTML}{EBF3FA}
+\definecolor{SoftOrange}{HTML}{FDF0EA}
+\definecolor{SoftGreen}{HTML}{E9F7F2}
+
+\title{Do Spectral Features Predict Harmful Reasoning Updates\\in Looped Language Models?}
+
+\author{
+  Muhammad Danish Zaheer Awan\thanks{Equal contribution. Group 14, Advanced Topics in Machine Learning (ATML). Code and reproducibility artifacts available at \url{https://github.com/umairs5/atml-project}.} \\
+  Roll No.\ 25280092
+  \And
+  Muhammad Saad$^*$ \\
+  Roll No.\ 25280089
+  \AND
+  Muhammad Umair$^*$ \\
+  Roll No.\ 25280013
+  \And
+  Ahmed Adil$^*$ \\
+  Roll No.\ 25280033
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Looped Language Models (LoopLMs) such as Ouro scale test-time computation by iteratively reapplying shared Transformer layers to latent representations. While recurrence improves mathematical reasoning up to an optimal depth, additional iterations frequently degrade accuracy---turning previously correct solutions into incorrect ones. Motivated by recent dynamical and spectral analyses of LoopLMs, we conduct a controlled, zero-leakage empirical test of a focused question: \emph{do training-free spectral features of latent hidden-state updates predict harmful reasoning transitions ($y_k{=}1 \to y_{k+1}{=}0$) beyond simpler geometric and prediction-based signals?} Evaluating \texttt{Ouro-1.4B} across recurrent depths $k \in \{1,\dots,8\}$ on 1,000 mathematical reasoning problems (500 GSM8K and 500 MATH-500; 7,000 transitions, 416 harmful), we establish four findings. First, accuracy peaks at $k{=}3$ on both GSM8K (80.6\%) and MATH-500 (48.6\%) before degrading steadily to $k{=}8$ ($-8.2$ and $-8.6$ percentage points), with 22.7\% of correct MATH-500 answers breaking on step $7{\to}8$. Second, under strictly question-grouped cross-validation and paired question-cluster bootstrapping, adding singular-value spectral features (temporal and token-window spectral entropy, effective rank, and top-1 energy) does \emph{not} reliably improve discrimination over depth-controlled geometric and prediction baselines: a modest gain on GSM8K extrapolation ($k{\ge}4$, $\Delta\text{AUROC}{=}{+}0.021$, $p{=}0.042$) fails to replicate on MATH-500 ($\Delta\text{AUROC}{=}{-}0.006$, $p{=}0.736$) or zero-shot out-of-distribution (OOD) transfer ($\Delta\text{AUROC}{=}{+}0.001$, $p{=}0.450$). Third, on harder competition math (MATH-500, $k{\ge}4$), simpler geometric and prediction features reach $0.621$--$0.622$ AUROC, outperforming both depth alone ($0.517$) and Ouro's native early-exit gate ($0.498$, $p{=}0.0005$), which fails to detect out-of-budget degradation. Fourth, an offline stopping controller trained only on GSM8K transfers zero-shot to MATH-500, reaching 51.0\% accuracy at mean depth $3.34$ and outperforming every fixed depth ($k{=}3$: 48.6\%, $k{=}4$: 47.2\%, $k{=}8$: 40.0\%) and Ouro's native gate (50.2\%). Together, our results establish clear empirical boundaries on post-hoc spectral monitoring for autoregressive LoopLM rollouts.
+\end{abstract}
+
+% =============================================================================
+\section{Introduction}
+\label{sec:intro}
+% =============================================================================
+
+Looped Language Models (LoopLMs)~\citep{dehghani2019universal,zhu2026ouro} decouple parameter count from computational depth by repeatedly executing a shared stack of Transformer blocks in latent space before decoding each token. Recent scaled LoopLMs such as \textsc{Ouro}~\citep{zhu2026ouro} demonstrate that iterating a 1.4B-parameter backbone over $T_{\max}{=}4$ recurrent steps matches substantially larger dense models on mathematical and multi-hop reasoning. However, scaling recurrent depth at test time is not monotonically beneficial: once computation exceeds a task-dependent or training-depth horizon, latent trajectories can drift, overshoot, or oscillate, causing reasoning accuracy to plateau or collapse~\citep{zhuang2026recurrence,yang2026stars,guo2026rightdirection}.
+
+Recent literature explains this degradation from complementary perspectives. \textsc{STARS}~\citep{yang2026stars} interprets LoopLM execution as a discrete-time dynamical system and shows that regularizing the Jacobian spectral radius $\rho(J) < 1$ during fine-tuning mitigates post-peak collapse. \citet{guo2026rightdirection} prove geometrically that even updates moving in a locally improving direction can overshoot due to negative directional curvature, while \citet{luo2026prediction} and \citet{olszowiec2026monitoring} analyze how margin trajectories and latent probes evolve across depth. These findings raise a natural, practically important question for \emph{training-free} inference-time monitoring: \emph{can spectral properties of observed hidden-state updates---specifically the singular-value spectrum of short temporal and token windows of $\Delta z_k = z_k - z_{k-1}$---predict when an additional recurrent step will corrupt a currently correct answer, beyond what simpler geometric norms and output-probability diagnostics already capture?}
+
+Rather than assuming spectral diagnostics are effective, we design a controlled, zero-leakage empirical study to test this hypothesis directly on \texttt{ByteDance/Ouro-1.4B} across 1,000 mathematical reasoning problems (500 GSM8K and 500 MATH-500) evaluated at fixed recurrent depths $k \in \{1,\dots,8\}$. Figure~\ref{fig:overview} summarizes our methodology.
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw=#1!70!black, fill=#1!10, rounded corners=4pt, line width=0.9pt,
+              align=center, minimum height=1.25cm, inner sep=6pt},
+  arr/.style={-{Stealth[length=2.4mm]}, line width=0.95pt, color=black!75}
+]
+  \node[box=AccentBlue, text width=2.8cm] (inp)
+    {\textbf{1. Math Rollouts}\\GSM8K ($n{=}500$)\\MATH-500 ($n{=}500$)\\Fixed $k \in \{1,\dots,8\}$};
+
+  \node[box=AccentPurple, text width=3.2cm, right=0.55cm of inp] (loop)
+    {\textbf{2. Ouro-1.4B Hooks}\\Extract $z_0,\dots,z_k$\\and logits $p_{k-1}, p_k$\\on answer span ($m{=}16$)};
+
+  \node[box=AccentOrange, text width=3.5cm, right=0.55cm of loop] (feat)
+    {\textbf{3. Depth-$\le k$ Features}\\\textbf{Geo:} $\|\Delta z_k\|$, cos, align\\\textbf{Pred:} conf, margin, $H$, $D_{\mathrm{KL}}$\\\textbf{Spec:} SVD ($w{=}4$ \& $m{=}16$)};
+
+  \node[box=AccentGreen, text width=3.4cm, right=0.55cm of feat] (eval)
+    {\textbf{4. Zero-Leakage Eval}\\Grouped CV + OOD\\Paired bootstrap CIs\\Offline stopping policy};
+
+  \draw[arr] (inp) -- (loop);
+  \draw[arr] (loop) -- (feat);
+  \draw[arr] (feat) -- (eval);
+
+  \node[font=\footnotesize\itshape, color=black!65, below=0.18cm of loop]
+    {Strict causality: no depth $k{+}1$ states or logits};
+  \node[font=\footnotesize\itshape, color=black!65, below=0.18cm of eval]
+    {Target: $y_k{=}1 \to y_{k+1}{=}0$ vs.\ $1 \to 1$};
+\end{tikzpicture}%
+}
+\caption{\textbf{Overview of our controlled diagnostic protocol.} For each problem and fixed recurrent depth $k \in \{1,\dots,8\}$ (early exit disabled), we extract hidden states $z_0,\dots,z_k$ and step logits $p_{k-1}, p_k$ strictly up to depth $k$ over the trailing $m{=}16$ answer-span tokens, compute Geometric, Prediction, and SVD Spectral features inline in FP32, and evaluate harmful-transition prediction ($y_k{=}1 \to y_{k+1}{=}0$) under question-grouped cross-validation, zero-shot OOD transfer, and offline early stopping.}
+\label{fig:overview}
+\end{figure}
+
+\paragraph{Contributions.} Our controlled assessment across 8,000 per-depth evaluations (7,000 transitions, 416 harmful updates) yields four primary empirical findings:
+\begin{enumerate}
+  \item \textbf{Consistent post-peak degradation across benchmarks.} On both GSM8K and MATH-500, \texttt{Ouro-1.4B} peaks at $k{=}3$ (80.6\% and 48.6\%)---one step below its default $k{=}4$---and degrades by $-8.2$ and $-8.6$ percentage points by $k{=}8$, with conditional harmful-transition rates peaking at 11.4\% (GSM8K) and 22.7\% (MATH-500) on step $7{\to}8$ (Section~\ref{sec:res_depth}).
+  \item \textbf{Controlled negative result on SVD spectral features.} Across linear (\texttt{logreg\_l2}), tree-based (\texttt{gbdt}), and neural (\texttt{mlp}) probes with paired question-cluster bootstrap tests, adding temporal and token-window SVD spectral features to depth-controlled Geometric + Prediction baselines yields \emph{no reliable gain}: a narrow GSM8K extrapolation bump ($k{\ge}4$: $\Delta\text{AUROC}{=}{+}0.021$, $p{=}0.042$; temporal-spectral \texttt{gbdt} peaking at $0.621$) fails to replicate on MATH-500 ($\Delta\text{AUROC}{=}{-}0.006$ to $-0.023$) or under zero-shot OOD transfer ($\Delta\text{AUROC}{=}{-}0.020$ at $k{\ge}2$, ${+}0.001$ at $k{\ge}4$) (Section~\ref{sec:res_ablation}).
+  \item \textbf{Ouro's native exit gate fails on hard-math extrapolation, whereas simpler diagnostics generalize.} On MATH-500 ($k{\ge}4$), \texttt{Ouro-1.4B}'s built-in \texttt{early\_exit\_gate} performs at chance ($0.498$ AUROC), while lightweight Geometric + Prediction models reach $0.621$--$0.622$ AUROC ($+0.123$ over the native gate, $p{=}0.0005$). Furthermore, we identify a systematic OOD calibration shift ($\text{ECE}: 0.002 \to 0.10$) driven by the $2.4\times$ higher harmful-transition prevalence on MATH-500 (Section~\ref{sec:res_calib}).
+  \item \textbf{Zero-shot offline early stopping beats every fixed depth on MATH-500.} Simulating an oracle-free inference-time stopping controller trained solely on GSM8K achieves 51.0\% accuracy on MATH-500 at mean depth $3.34$---outperforming every fixed depth ($k{=}3$: 48.6\%, $k{=}4$: 47.2\%, $k{=}8$: 40.0\%) and Ouro's native exit gate (50.2\%) while halving compute relative to $k{=}8$ (Section~\ref{sec:res_controller}).
+\end{enumerate}
+
+% =============================================================================
+\section{Related Work}
+\label{sec:related}
+% =============================================================================
+
+\paragraph{Looped Language Models and Test-Time Recurrence.}
+Universal Transformers~\citep{dehghani2019universal} introduced weight-tied depth recurrence across Transformer layers. Recently, \citet{zhu2026ouro} scaled this paradigm in \textsc{Ouro} (1.4B and 2.6B), training with a variational exit objective over $T_{\max}{=}4$ recurrent steps (Stage~I) followed by an adaptive early-exit gate trained on frozen step-wise loss reductions (Stage~II). While recurrence improves multi-hop knowledge manipulation, both \citet{zhu2026ouro} and \citet{zhuang2026recurrence} observe that test-time extrapolation beyond trained depth ($k > 4$) often causes accuracy to plateau or decline.
+
+\paragraph{Spectral and Geometric Instability in Recurrent Depth.}
+Viewing a LoopLM as an iterated map $z_{k+1} = F(z_k)$, \citet{yang2026stars} (\textsc{STARS}) analyze stability through the Jacobian spectral radius $\rho(J(z^\star))$ and show that single-step JVP spectral-radius regularization during fine-tuning substantially slows post-peak degradation on math benchmarks. Complementarily, \citet{guo2026rightdirection} analyze finite-step failure along the single-step interpolation $z_k + \alpha \Delta z_k$ under teacher-forced reference utility, demonstrating that 1.4--49.2\% of harmful steps move in a locally improving direction ($A > 0$) yet overshoot due to negative curvature. Notably, \citet{guo2026rightdirection} find that generic state/output change norms correlate weakly with teacher-forced utility drop (AUROC $0.29$--$0.58$). Our study complements both works by testing whether \emph{training-free SVD spectral summaries} of observed latent updates overcome that diagnostic ceiling on \emph{free-form autoregressive chain-of-thought (CoT) rollouts}.
+
+\paragraph{Prediction Dynamics and Latent Monitoring.}
+\citet{luo2026prediction} formalize candidate-score trajectories across depth, decomposing endpoint accuracy changes into corrections ($N_{\mathrm{W}\to\mathrm{C}}$) and degradations ($N_{\mathrm{C}\to\mathrm{W}}$), and show that retrospective margin headroom does not automatically translate into online stopping gains without predictive modeling. \citet{olszowiec2026monitoring} similarly study latent-state monitoring in LoopLMs. Following \citet{luo2026prediction}, we adopt strict whole-question cluster bootstrapping and explicitly separate diagnostic discrimination from online stopping performance.
+
+% =============================================================================
+\section{Methodology}
+\label{sec:method}
+% =============================================================================
+
+\subsection{Looped Model, Fixed-Depth Hooking, and Exact KV-Cache Parity}
+
+We evaluate \texttt{ByteDance/Ouro-1.4B}~\citep{zhu2026ouro}, a 24-layer, 16-head (full multi-head attention, $d{=}2048$, vocab size $V{=}49{,}152$) LoopLM trained with default depth $T_{\max}{=}4$. Given token embeddings $z_0 = \mathrm{embed}(x) \in \mathbb{R}^{L \times d}$, each recurrent iteration $j \in \{1,\dots,k\}$ applies the shared 24-layer Transformer stack $\mathcal{M}^{24}$ followed by final RMSNorm:
+\begin{equation}
+  z_j = \mathrm{RMSNorm}\!\left(\mathcal{M}^{24}(z_{j-1})\right), \qquad
+  p_j = \mathrm{softmax}\!\left(W_{\mathrm{lm}} z_j\right), \qquad
+  g_j = w_{\mathrm{gate}}^\top z_j + b_{\mathrm{gate}},
+\end{equation}
+where $p_j \in \Delta^{V-1}$ is the step-$j$ next-token distribution and $g_j \in \mathbb{R}$ is Ouro's built-in \texttt{early\_exit\_gate} logit~\citep{zhu2026ouro}. To isolate fixed-depth behavior across $k \in \{1,\dots,8\}$ without adaptive halting confounds, we set \texttt{total\_ut\_steps} $= k$ and \texttt{early\_exit\_threshold} $= 1.0$. All inference runs in native \texttt{bfloat16} on NVIDIA L4 GPUs using \texttt{transformers==4.54.1} (with a runtime compatibility patch for \texttt{UniversalTransformerCache} setter/mask-size APIs verified to produce 100\% bit-identical tokens between batched left-padded \texttt{use\_cache=True} and single-sequence uncached decoding).
+
+\subsection{Benchmarks, Prompting, and Harmful-Transition Labeling}
+
+We evaluate two mathematical reasoning benchmarks totaling 1,000 unique test questions:
+\begin{itemize}
+  \item \textbf{GSM8K}~\citep{cobbe2021gsm8k}: First 500 problems from the official \texttt{openai/gsm8k} test split (4-shot CoT prompting, greedy decoding, \texttt{max\_new\_tokens} $= 320$, truncated at stop strings such as \texttt{\textbackslash n\textbackslash nQuestion:}). Answers are extracted via a priority cascade (\texttt{\#\#\#\#}, brace-balanced \texttt{\textbackslash boxed\{\}}, explicit answer phrases, numeric fallback) and graded by exact/numeric equivalence ($\text{tol}{=}10^{-6}$).
+  \item \textbf{MATH-500}~\citep{hendrycks2021math,lightman2024lets}: All 500 competition problems from \texttt{HuggingFaceH4/MATH-500} test split (4-shot CoT prompting, greedy decoding, \texttt{max\_new\_tokens} $= 448$). Extracted answers are normalized in LaTeX and graded via exact string, numeric, and symbolic (\texttt{SymPy}) equivalence.
+\end{itemize}
+
+For each question $q$ and depth $k \in \{1,\dots,8\}$, we generate completion $c_{q,k}$ and record binary exact-match correctness $y_{q,k} \in \{0,1\}$. A transition $(q, k \to k{+}1)$ for $k \in \{1,\dots,7\}$ is labeled \textbf{harmful} ($Y_{q,k}{=}1$) if $y_{q,k}{=}1$ and $y_{q,k+1}{=}0$, and \textbf{safe} ($Y_{q,k}{=}0$) if $y_{q,k}{=}1$ and $y_{q,k+1}{=}1$.
+
+\subsection{Leakage-Free Diagnostic Feature Groups}
+\label{sec:features}
+
+After generating $c_{q,k}$ at depth $k$ and stripping stop/EOS tokens, we run a single no-cache forward pass of the depth-$k$ model on $[x_q, c_{q,k}]$ (passing explicit RoPE-safe \texttt{position\_ids}) and slice states $z_0,\dots,z_k$ to the trailing $M = \min(m, L{-}1)$ content-predicting positions ($m{=}16$, excluding the final EOS-predicting position). To satisfy strict zero-leakage and disk constraints, scalar features are computed inline in \texttt{float32} strictly from $\{z_0,\dots,z_k\}$ and $\{p_{k-1}, p_k\}$---depth $k{+}1$ is never accessed. Let $\Delta z_j = z_j - z_{j-1} \in \mathbb{R}^{M \times d}$ for $j \in \{1,\dots,k\}$. We construct three feature groups (27 core diagnostic features; 28 including depth $k$, retaining both span-mean and last-span-token summaries):
+
+\paragraph{Group 1: Geometric Features (8 features).}
+At each span token $t \in \{1,\dots,M\}$: update norm $\|\Delta z_{k,t}\|_2$, relative update norm $\|\Delta z_{k,t}\|_2 / (\|z_{k-1,t}\|_2 + \epsilon)$, state cosine similarity $\cos(z_{k,t}, z_{k-1,t})$, and consecutive update alignment $\cos(\Delta z_{k,t}, \Delta z_{k-1,t})$ (defined for $k \ge 2$).
+
+\paragraph{Group 2: Prediction Features (10 features).}
+From per-step next-token distributions $p_{k,t}$ and $p_{k-1,t}$: top-1 confidence $p_{k,t}^{(1)}$, top-1 vs.\ top-2 margin $p_{k,t}^{(1)} - p_{k,t}^{(2)}$, Shannon entropy $H(p_{k,t}) = -\sum_v p_{k,t}(v)\log p_{k,t}(v)$, step-to-step KL divergence $D_{\mathrm{KL}}(p_{k,t} \,\|\, p_{k-1,t})$, and argmax flip indicator $\mathbb{I}[\arg\max_v p_{k,t}(v) \ne \arg\max_v p_{k-1,t}(v)]$ (defined for $k \ge 2$).
+
+\paragraph{Group 3: Spectral Features (9 core features).}
+Given a 2D update matrix $U \in \mathbb{R}^{r \times d}$ with singular values $\sigma_1 \ge \dots \ge \sigma_{\min(r,d)} \ge 0$, we define normalized variance shares (eigenvalues of $U U^\top / \|U\|_F^2$):
+\begin{equation}
+  \pi_i = \frac{\sigma_i^2}{\sum_j \sigma_j^2}, \qquad
+  H_{\mathrm{spec}}(U) = -\sum_{\pi_i > 0} \pi_i \log \pi_i, \qquad
+  \mathrm{erank}(U) = \exp\!\left(H_{\mathrm{spec}}(U)\right), \qquad
+  \rho_1(U) = \pi_1.
+\end{equation}
+This variance-normalized effective rank parallels the $\ell_1$-normalized effective rank of \citet{roy2007effective}, lying in $[1, \min(r,d)]$ and measuring whether latent updates concentrate along a single dominant direction ($\rho_1 \to 1$, $\mathrm{erank} \to 1$) or diffuse across multiple orthogonal directions ($\mathrm{erank} \to r$). We evaluate $(H_{\mathrm{spec}}, \mathrm{erank}, \rho_1)$ on two complementary update matrices:
+\begin{enumerate}
+  \item \textbf{Temporal depth window ($w{=}4$):} $U_k^{\mathrm{temp}} = [\Delta z_{k-w_{\mathrm{eff}}+1}, \dots, \Delta z_k] \in \mathbb{R}^{w_{\mathrm{eff}} \times d}$ with $w_{\mathrm{eff}} = \min(4, k)$, computed for both span-mean updates and last-token updates (6 features).
+  \item \textbf{Token window at depth $k$ ($m{=}16$):} $U_k^{\mathrm{tok}} = [\Delta z_{k,1}, \dots, \Delta z_{k,M}] \in \mathbb{R}^{M \times d}$ (3 features).
+\end{enumerate}
+Crucially, we \emph{exclude} window lengths $(w_{\mathrm{eff}}, M)$ from all spectral feature sets so spectral predictors cannot implicitly encode depth $k$. We also log Ouro's native \texttt{early\_exit\_gate} mean logit $g_k$ as an external reference baseline.
+
+\subsection{Zero-Leakage Evaluation Protocol and Statistical Testing}
+\label{sec:protocol}
+
+To guard against subtle confounds and data leakage, we enforce five methodological safeguards:
+\begin{itemize}
+  \item \textbf{Conditioning on $y_k{=}1$.} Harmful-transition predictors are trained and evaluated strictly on currently-correct states ($y_{q,k}{=}1$), distinguishing harmful ($1{\to}0$) from safe ($1{\to}1$) updates rather than conflating harm with baseline correctness.
+  \item \textbf{Dual-regime depth control ($k{\ge}2$ vs.\ $k{\ge}4$).} We evaluate both $k \ge 2$ (all rows with finite lag-1 features; zero NaNs across all 7,000 rows) and the \emph{unconfounded depth-extrapolation regime} $k \ge 4$, where $w_{\mathrm{eff}} \equiv 4$ is constant for every row and Ouro operates beyond its trained depth $T_{\max}{=}4$. Every ablation group includes depth $k$ explicitly alongside a \texttt{depth\_only} control.
+  \item \textbf{Question-grouped CV and inside-fold preprocessing.} All within-dataset evaluations use 5-fold \texttt{StratifiedGroupKFold} grouped strictly by \texttt{question\_id} (asserted disjoint per fold). Median imputation, standardization, and F1 operating thresholds are fit strictly on training folds.
+  \item \textbf{Three lightweight predictor families.} We evaluate L2-regularized Logistic Regression (\texttt{logreg\_l2}, $C{=}0.1$, naturally calibrated), shallow regularized Gradient Boosted Trees (\texttt{gbdt}, depth 2, 100 trees, min leaf 20), and a single-hidden-layer MLP (\texttt{mlp}, 32 units, $\alpha{=}1.0$, early stopping).
+  \item \textbf{Paired question-cluster bootstrap ($B{=}2{,}000$).} Because transitions from the same question across depths are correlated, all 95\% confidence intervals and paired tests for incremental value ($\Delta\text{AUROC} = \text{AUROC}(\text{full}) - \text{AUROC}(\text{base})$) resample entire \texttt{question\_id} clusters with replacement using exact tie-aware Mann--Whitney $U$ AUROC. We evaluate AUROC, AUPRC, Precision, Recall, F1, Brier score, and 10-bin Expected Calibration Error (ECE)~\citep{guo2017calibration}, plus zero-shot OOD transfer (GSM8K $\to$ MATH-500 and reverse).
+\end{itemize}
+
+% =============================================================================
+\section{Empirical Results}
+\label{sec:results}
+% =============================================================================
+
+\subsection{Recurrent-Depth Baselines and Transition Dynamics}
+\label{sec:res_depth}
+
+Table~\ref{tab:depth_baselines} and Figure~\ref{fig:depth_curve} characterize \texttt{Ouro-1.4B}'s reasoning accuracy and transition dynamics across $k \in \{1,\dots,8\}$ on all 1,000 test problems.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Recurrent-depth accuracy and transition counts on GSM8K ($n{=}500$) and MATH-500 ($n{=}500$).} Both benchmarks peak at $k{=}3$ (bold)---one step below Ouro's default $k{=}4$---and degrade by more than 8 percentage points by $k{=}8$. Conditional harmful rate $P(y_{k+1}{=}0 \mid y_k{=}1)$ is $2.4\times$ higher on MATH-500 (17.07\% vs.\ 7.07\%) and peaks at step $7{\to}8$ on both datasets.}
+\label{tab:depth_baselines}
+\small
+\begin{tabular}{c|rr|rr|rrrr}
+\toprule
+& \multicolumn{2}{c|}{\textbf{Exact-Match Acc. (\%)}} & \multicolumn{2}{c|}{\textbf{Harmful Rate (\%)}} & \multicolumn{4}{c}{\textbf{MATH-500 Transition Counts ($k{\to}k{+}1$)}} \\
+Depth $k$ & GSM8K & MATH-500 & GSM8K & MATH-500 & Harm ($1{\to}0$) & Safe ($1{\to}1$) & Recov ($0{\to}1$) & Wrong ($0{\to}0$) \\
+\midrule
+1 & 20.0 & 20.8 & 12.0 & 14.4 & 15 & 89 & 101 & 295 \\
+2 & 67.4 & 38.0 & 4.2 & 9.5 & 18 & 172 & 71 & 239 \\
+3 & \textbf{80.6} & \textbf{48.6} & 6.5 & 17.3 & 42 & 201 & 35 & 222 \\
+4 & 79.0 & 47.2 & 6.1 & 18.2 & 43 & 193 & 36 & 228 \\
+5 & 77.8 & 45.8 & 5.4 & 16.6 & 38 & 191 & 34 & 237 \\
+6 & 78.0 & 45.0 & 7.4 & 18.2 & 41 & 184 & 36 & 239 \\
+7 & 75.4 & 44.0 & \textbf{11.4} & \textbf{22.7} & 50 & 170 & 30 & 250 \\
+8 & 72.4 & 40.0 & --- & --- & --- & --- & --- & --- \\
+\midrule
+\rowcolor{RowShade}
+\textbf{Total / Drop} & \textbf{$-$8.2 pp} & \textbf{$-$8.6 pp} & \textbf{7.07\%} & \textbf{17.07\%} & \textbf{247} & \textbf{1,200} & \textbf{343} & \textbf{1,710} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_depth_accuracy_and_transitions.pdf}
+  \caption{\textbf{Recurrent-depth scaling and harmful transition rates across 1,000 math problems.} \textbf{(a)} Exact-match accuracy (95\% Wilson CIs) climbs sharply from $k{=}1$ to a peak at $k{=}3$ on both GSM8K (80.6\%) and MATH-500 (48.6\%), then declines monotonically through $k{=}8$ ($-8.2$ pp and $-8.6$ pp). \textbf{(b)} Conditional harmful transition rate $P(y_{k+1}{=}0 \mid y_k{=}1)$ rises strongly during depth extrapolation, reaching 11.4\% (GSM8K) and 22.7\% (MATH-500) on step $7{\to}8$.}
+  \label{fig:depth_curve}
+\end{figure}
+
+\paragraph{Both benchmarks exhibit parallel inverted-U scaling.}
+Accuracy rises rapidly across early loops ($k{=}1{\to}3$: $+60.6$ pp on GSM8K; $+27.8$ pp on MATH-500), peaks at $k{=}3$ rather than Ouro's training horizon $k{=}4$, and declines steadily thereafter. Across $k{=}1{\dots}7$, we observe 169 harmful transitions vs.\ 2,220 safe transitions on GSM8K (7.07\% conditional rate; 157 harmful across 2,290 rows at $k{\ge}2$) and 247 harmful vs.\ 1,200 safe transitions on MATH-500 (17.07\% conditional rate; 232 harmful across 1,343 rows at $k{\ge}2$). On MATH-500, harmful transitions outnumber recoveries at every transition from $k{=}3$ onward, culminating in 50 harmful vs.\ 30 recovery transitions at $7{\to}8$.
+
+\subsection{Harmful-Transition Prediction and Controlled Ablations}
+\label{sec:res_ablation}
+
+Table~\ref{tab:main_ablations} reports the controlled feature-ablation ladder across GSM8K CV, MATH-500 CV, and zero-shot OOD transfer (GSM8K $\to$ MATH-500) for both $k{\ge}2$ and the unconfounded $k{\ge}4$ regime, and Table~\ref{tab:bootstrap} reports paired question-cluster bootstrap tests for incremental spectral value. Figure~\ref{fig:ablation_kge4} visualizes the $k{\ge}4$ comparison across all three splits. Full results for all 14 feature sets and all three model families (\texttt{logreg\_l2}, \texttt{gbdt}, \texttt{mlp}) appear in Appendix~\ref{app:full_tables}.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Controlled ablation study for harmful-transition prediction ($y_k{=}1$).} AUROC [95\% question-bootstrap CI], AUPRC, and ECE across 5-fold grouped CV (GSM8K, MATH-500) and zero-shot OOD transfer (GSM8K $\to$ MATH-500). Bold marks the highest AUROC per panel; shaded rows highlight the primary baseline (\texttt{k+Geo+Pred}) and full spectral model (\texttt{k+Geo+Pred+Spec}).}
+\label{tab:main_ablations}
+\scriptsize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{l|cc|cc|cc|cc}
+\toprule
+& \multicolumn{2}{c|}{\textbf{GSM8K CV ($k{\ge}2$)}} & \multicolumn{2}{c|}{\textbf{GSM8K CV ($k{\ge}4$)}} & \multicolumn{2}{c|}{\textbf{MATH-500 CV ($k{\ge}4$)}} & \multicolumn{2}{c}{\textbf{OOD GSM$\to$MATH ($k{\ge}4$)}} \\
+\textbf{Feature Set (\texttt{logreg\_l2})} & AUROC [95\% CI] & ECE & AUROC [95\% CI] & ECE & AUROC [95\% CI] & ECE & AUROC [95\% CI] & ECE \\
+\midrule
+\texttt{depth\_only} & 0.565 [0.518, 0.609] & .002 & 0.560 [0.504, 0.616] & .006 & 0.517 [0.470, 0.565] & .002 & 0.530 [0.486, 0.575] & .114 \\
+\texttt{k\_plus\_ouro\_gate} & 0.564 [0.517, 0.609] & .003 & 0.557 [0.498, 0.615] & .004 & 0.498 [0.452, 0.545] & .015 & 0.505 [0.461, 0.549] & .114 \\
+\texttt{k\_plus\_geo} & 0.562 [0.517, 0.607] & .003 & 0.564 [0.508, 0.622] & .005 & 0.605 [0.557, 0.652] & .012 & 0.537 [0.488, 0.584] & .101 \\
+\texttt{k\_plus\_pred} & 0.567 [0.517, 0.615] & .002 & 0.556 [0.497, 0.612] & .005 & 0.584 [0.536, 0.636] & .010 & 0.551 [0.506, 0.598] & .120 \\
+\rowcolor{RowShade}
+\texttt{k\_plus\_geo\_pred} & 0.571 [0.521, 0.621] & .003 & 0.558 [0.501, 0.615] & .006 & \textbf{0.621} [0.571, 0.670] & .006 & 0.555 [0.502, 0.601] & .108 \\
+\texttt{k\_plus\_spec\_temp} & 0.562 [0.515, 0.607] & .001 & 0.553 [0.495, 0.610] & .003 & 0.534 [0.488, 0.579] & .003 & 0.539 [0.493, 0.584] & .112 \\
+\texttt{k\_plus\_spec\_tok} & 0.570 [0.525, 0.614] & .005 & 0.582 [0.530, 0.634] & .002 & 0.517 [0.469, 0.566] & .008 & 0.521 [0.474, 0.570] & .108 \\
+\texttt{k\_plus\_spec} & \textbf{0.572} [0.527, 0.618] & .002 & \textbf{0.589} [0.538, 0.641] & .002 & 0.526 [0.479, 0.572] & .004 & 0.533 [0.486, 0.581] & .104 \\
+\rowcolor{RowShade}
+\texttt{k\_plus\_geo\_pred\_spec} & 0.563 [0.514, 0.611] & .005 & 0.579 [0.527, 0.631] & .007 & 0.616 [0.567, 0.664] & .012 & \textbf{0.556} [0.506, 0.603] & .093 \\
+\midrule
+\multicolumn{9}{l}{\textbf{Nonlinear Comparison (\texttt{gbdt})}} \\
+\midrule
+\texttt{depth\_only} & \textbf{0.561} [0.515, 0.608] & .000 & 0.547 [0.492, 0.602] & .000 & 0.497 [0.450, 0.544] & .011 & 0.537 [0.492, 0.582] & .114 \\
+\texttt{k\_plus\_pred} & 0.526 [0.477, 0.575] & .011 & 0.566 [0.507, 0.626] & .012 & \textbf{0.622} [0.575, 0.668] & .026 & \textbf{0.565} [0.514, 0.616] & .083 \\
+\rowcolor{RowShade}
+\texttt{k\_plus\_geo\_pred} & 0.541 [0.493, 0.590] & .014 & 0.574 [0.512, 0.632] & .019 & 0.612 [0.564, 0.660] & .036 & 0.564 [0.519, 0.607] & .081 \\
+\texttt{k\_plus\_spec\_temp} & 0.556 [0.504, 0.609] & .011 & \textbf{0.621} [0.564, 0.675] & .008 & 0.544 [0.495, 0.590] & .033 & 0.519 [0.472, 0.565] & .075 \\
+\rowcolor{RowShade}
+\texttt{k\_plus\_geo\_pred\_spec} & 0.555 [0.510, 0.600] & .018 & 0.576 [0.521, 0.631] & .031 & 0.604 [0.556, 0.650] & .037 & 0.557 [0.510, 0.603] & .082 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Paired question-cluster bootstrap tests ($B{=}2{,}000$) for incremental spectral value and gate comparisons.} Positive $\Delta\text{AUROC}$ favors the first model; $p$ is one-sided for $H_1: \Delta\text{AUROC} > 0$.}
+\label{tab:bootstrap}
+\small
+\begin{tabular}{lllrcc}
+\toprule
+\textbf{Evaluation Split} & \textbf{Model} & \textbf{Comparison} & \textbf{$\Delta$AUROC [95\% CI]} & \textbf{$p$ (1-sided)} & \textbf{$\Delta$AUPRC} \\
+\midrule
+GSM8K CV ($k{\ge}2$) & \texttt{logreg\_l2} & $+$Spec over \texttt{k+Geo+Pred} & $-0.0078$ [$-0.036, +0.021$] & 0.685 & $-0.0021$ \\
+GSM8K CV ($k{\ge}2$) & \texttt{gbdt} & $+$Spec over \texttt{k+Geo+Pred} & $+0.0137$ [$-0.017, +0.049$] & 0.187 & $-0.0063$ \\
+\rowcolor{SoftGreen}
+GSM8K CV ($k{\ge}4$) & \texttt{logreg\_l2} & $+$Spec over \texttt{k+Geo+Pred} & $+0.0207$ [$-0.003, +0.046$] & \textbf{0.042} & $+0.0026$ \\
+GSM8K CV ($k{\ge}4$) & \texttt{gbdt} & $+$Spec over \texttt{k+Geo+Pred} & $+0.0023$ [$-0.031, +0.037$] & 0.457 & $-0.0014$ \\
+\midrule
+MATH-500 CV ($k{\ge}2$) & \texttt{logreg\_l2} & $+$Spec over \texttt{k+Geo+Pred} & $-0.0042$ [$-0.020, +0.011$] & 0.702 & $-0.0129$ \\
+MATH-500 CV ($k{\ge}2$) & \texttt{gbdt} & $+$Spec over \texttt{k+Geo+Pred} & $-0.0234$ [$-0.038, -0.008$] & 0.999 & $-0.0205$ \\
+MATH-500 CV ($k{\ge}4$) & \texttt{logreg\_l2} & $+$Spec over \texttt{k+Geo+Pred} & $-0.0055$ [$-0.022, +0.012$] & 0.736 & $-0.0097$ \\
+MATH-500 CV ($k{\ge}4$) & \texttt{gbdt} & $+$Spec over \texttt{k+Geo+Pred} & $-0.0082$ [$-0.029, +0.011$] & 0.779 & $-0.0066$ \\
+\rowcolor{SoftBlue}
+MATH-500 CV ($k{\ge}4$) & \texttt{logreg\_l2} & Full vs.\ \texttt{k+OuroGate} & $+0.1180$ [$+0.056, +0.180$] & \textbf{0.0005} & $+0.0465$ \\
+\midrule
+OOD GSM$\to$MATH ($k{\ge}2$) & \texttt{logreg\_l2} & $+$Spec over \texttt{k+Geo+Pred} & $-0.0197$ [$-0.040, +0.000$] & 0.971 & $-0.0073$ \\
+OOD GSM$\to$MATH ($k{\ge}4$) & \texttt{logreg\_l2} & $+$Spec over \texttt{k+Geo+Pred} & $+0.0012$ [$-0.020, +0.022$] & 0.450 & $+0.0005$ \\
+OOD MATH$\to$GSM ($k{\ge}2$) & \texttt{logreg\_l2} & $+$Spec over \texttt{k+Geo+Pred} & $-0.0154$ [$-0.036, +0.005$] & 0.920 & $-0.0027$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2b_ablation_auroc_kge4_logreg_l2.pdf}
+  \caption{\textbf{Unconfounded depth-extrapolation ($k{\ge}4$, constant $w{=}4$) ablation AUROC across all three evaluation splits (\texttt{logreg\_l2}).} While spectral features show a modest advantage on GSM8K CV ($0.589$ vs.\ $0.558$ for \texttt{k+Geo+Pred}), that gain vanishes on MATH-500 CV ($0.526$ vs.\ $0.621$) and under zero-shot OOD transfer ($0.556$ vs.\ $0.555$). On MATH-500, \texttt{k+Geo+Pred} ($0.621$) substantially outperforms both depth alone ($0.517$) and Ouro's native exit gate ($0.498$, $p{=}0.0005$).}
+  \label{fig:ablation_kge4}
+\end{figure}
+
+\paragraph{No reliable incremental gain from SVD spectral features.}
+Across the primary $k{\ge}2$ regime, adding spectral features to \texttt{k+Geo+Pred} yields no significant improvement on GSM8K ($\Delta\text{AUROC}{=}{-}0.008$, $p{=}0.685$ for \texttt{logreg\_l2}; $+0.014$, $p{=}0.187$ for \texttt{gbdt}) and slightly degrades performance on MATH-500 ($\Delta\text{AUROC}{=}{-}0.004$ for \texttt{logreg\_l2}; $-0.023$, $95\%$ CI $[-0.038, -0.008]$ for \texttt{gbdt}). In the unconfounded GSM8K extrapolation regime ($k{\ge}4$), we do observe a narrow positive pocket: adding spectral features improves \texttt{logreg\_l2} from $0.558$ to $0.579$ ($\Delta\text{AUROC}{=}{+}0.021$, $p{=}0.042$), \texttt{k+Spectral} alone reaches $0.589$, and \texttt{gbdt} on temporal spectral features alone reaches $0.621$ ($[0.564, 0.675]$)---the highest single AUROC on GSM8K. Critically, however, \emph{this spectral advantage does not replicate on MATH-500 ($k{\ge}4$)} ($\Delta\text{AUROC}{=}{-}0.006$ for \texttt{logreg\_l2}, $-0.008$ for \texttt{gbdt}), nor under zero-shot OOD transfer in either direction (GSM8K $\to$ MATH-500: $+0.001$ at $k{\ge}4$, $-0.020$ at $k{\ge}2$; MATH-500 $\to$ GSM8K: $-0.015$).
+
+\paragraph{Simpler Geometric and Prediction signals beat Ouro's native exit gate on MATH-500.}
+On MATH-500 ($k{\ge}4$, 172 harmful transitions), harmful updates are meaningfully more predictable than depth alone: \texttt{k+Geo+Pred} (\texttt{logreg\_l2}) achieves $0.621$ AUROC ($+0.104$ over \texttt{depth\_only} $0.517$) and \texttt{k+Pred} (\texttt{gbdt}) achieves $0.622$ AUROC ($0.298$ AUPRC vs.\ $0.194$ for \texttt{depth\_only}). Strikingly, Ouro's own \texttt{early\_exit\_gate} collapses to random chance ($0.498$ AUROC) on MATH-500 extrapolation, trailing our diagnostic predictor by $-0.118$ to $-0.123$ AUROC ($p{=}0.0005$). Because Ouro's Stage~II adaptive gate was trained only on step-wise cross-entropy reductions within $T_{\max}{=}4$~\citep{zhu2026ouro}, its halting logits do not capture out-of-budget reasoning regressions on hard competition math.
+
+\subsection{Calibration, Prevalence Shift, and Feature Attribution}
+\label{sec:res_calib}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_roc_pr_calibration_gsm8k.pdf}\\[0.45em]
+  \includegraphics[width=\textwidth]{figures/fig3b_roc_pr_calibration_ood_math500.pdf}
+  \caption{\textbf{ROC, Precision--Recall, and quantile-bin calibration curves (\texttt{logreg\_l2}, $k{\ge}2$).} \textbf{Top:} In-domain GSM8K-500 grouped CV exhibits tight calibration ($\text{ECE}{=}0.002$--$0.005$) across all feature groups, with overlapping ROC/PR curves. \textbf{Bottom:} Under zero-shot OOD transfer to MATH-500, calibration shifts upward above the diagonal ($\text{ECE} \approx 0.10$) because MATH-500's base harmful prevalence ($17.3\%$) is $2.4\times$ higher than GSM8K's ($6.9\%$).}
+  \label{fig:roc_cal}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.86\textwidth]{figures/fig4_feature_importance_kge4.pdf}
+  \caption{\textbf{Top standardized log-odds coefficients on GSM8K ($k{\ge}4$, unconfounded window $w{=}4$, \texttt{logreg\_l2}) with 95\% question-bootstrap CIs.} Controlling jointly for all feature groups, depth $k$ ($+0.581$), mean update norm $\|\Delta z_k\|_2$ ($+0.385$), and token-window effective rank ($+0.244$, CI $[+0.062, +0.431]$) carry the largest positive associations with harmful updates.}
+  \label{fig:feat_imp}
+\end{figure}
+
+Figure~\ref{fig:roc_cal} compares discrimination and calibration in-domain (GSM8K) vs.\ zero-shot OOD (GSM8K $\to$ MATH-500). In-domain \texttt{logreg\_l2} achieves near-perfect calibration ($\text{ECE}{=}0.001$--$0.007$ on GSM8K; $0.004$--$0.012$ on MATH-500 $k{\ge}4$), whereas \texttt{mlp} severely overfits probabilities ($\text{ECE}{=}0.11$--$0.38$). Under zero-shot OOD transfer, predicted risks stay tightly clustered around GSM8K's $7\%$ prior while observed MATH-500 failure rates lie near $17\%$, inflating ECE to ${\approx}0.10$ and highlighting the necessity of target-domain prior/temperature recalibration~\citep{guo2017calibration} before deploying fixed probability thresholds OOD.
+
+Figure~\ref{fig:feat_imp} examines multivariate attribution on GSM8K ($k{\ge}4$). After controlling for depth $k$ ($+0.581$, CI $[+0.248, +0.900]$) and mean update norm $\|\Delta z_k\|_2$ ($+0.385$, CI $[+0.108, +0.632]$), token-window effective rank ($\mathrm{erank}(U_k^{\mathrm{tok}})$: $+0.244$, CI $[+0.062, +0.431]$) and last-token temporal spectral entropy ($+0.141$, CI $[+0.018, +0.259]$) remain statistically non-zero. Univariately on GSM8K $k{\ge}4$, lower temporal top-1 energy ($\rho_1$: $0.518$ harmful vs.\ $0.548$ safe, Cohen's $d{=}{-}0.204$) ranks third behind $k$ ($d{=}0.282$) and \texttt{ouro\_gate\_logit\_k} ($d{=}{-}0.263$), followed closely by $D_{\mathrm{KL}}(p_k \| p_{k-1})$ ($d{=}0.193$) and $H(p_k)$ ($d{=}0.224$). Physically, diffuse multi-directional latent updates are weakly associated with impending failure on GSM8K, yet this signal is neither large enough nor invariant enough to generalize cleanly to MATH-500.
+
+\subsection{Offline Inference-Time Stopping Controller}
+\label{sec:res_controller}
+
+Following Section~IV of our experimental plan, we evaluate an oracle-free offline stopping controller: starting at $k_{\min}{=}3$, the controller halts at the earliest depth $k \in \{3,\dots,7\}$ where predicted risk $\hat{p}(q,k) \ge \tau$, otherwise running to $k_{\max}{=}8$. Crucially, test-time decisions never observe $y_k$; GSM8K uses strictly out-of-fold risk scores, while MATH-500 uses zero-shot OOD scores trained solely on GSM8K (\texttt{logreg\_l2}). Table~\ref{tab:controller} and Figure~\ref{fig:controller} summarize the resulting Accuracy vs.\ Mean Depth Pareto frontiers.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Offline inference-time stopping controller results ($k_{\min}{=}3$, $k_{\max}{=}8$, \texttt{logreg\_l2}).} Best end-to-end accuracy across threshold sweep $\tau$ (zero oracle $y_k$ used at test time) compared against fixed-depth baselines and the per-question oracle ceiling. On zero-shot OOD MATH-500, learned controllers beat every fixed depth and Ouro's native exit gate.}
+\label{tab:controller}
+\small
+\begin{tabular}{l|cc|cc}
+\toprule
+& \multicolumn{2}{c|}{\textbf{GSM8K-500 (Out-of-Fold)}} & \multicolumn{2}{c}{\textbf{MATH-500 (Zero-Shot OOD)}} \\
+\textbf{Policy / Controller} & Accuracy (\%) & Mean Depth $\bar{k}$ & Accuracy (\%) & Mean Depth $\bar{k}$ \\
+\midrule
+Fixed depth $k{=}8$ (extrapolation) & 72.4 & 8.00 & 40.0 & 8.00 \\
+Fixed depth $k{=}4$ (Ouro default) & 79.0 & 4.00 & 47.2 & 4.00 \\
+Fixed depth $k{=}3$ (best fixed depth) & 80.6 & 3.00 & 48.6 & 3.00 \\
+\midrule
+Ouro Native Exit Gate ($g_k$) & \textbf{81.8} & 3.37 & 50.2 & 3.31 \\
+Controller: \texttt{k + Geo + Pred} & 80.6 & 3.00 & 50.6 & 3.35 \\
+Controller: \texttt{k + Spectral} & 80.6 & 3.00 & \textbf{51.0} & 3.45 \\
+\rowcolor{RowShade}
+Controller: \texttt{k + Geo + Pred + Spec} & 80.8 & 3.06 & \textbf{51.0} & 3.34 \\
+\midrule
+Oracle stopping ceiling ($k \in [3,8]$) & \emph{91.0} & \emph{3.71} & \emph{64.0} & \emph{5.12} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig5_controller_pareto.pdf}
+  \caption{\textbf{Accuracy vs.\ average recurrent depth Pareto frontier for offline stopping controllers ($k_{\min}{=}3$).} \textbf{(a)} On GSM8K-500 (OOF), Ouro's native exit gate peaks at 81.8\% ($\bar{k}{=}3.37$), while \texttt{k+Spectral} sits above fixed-depth and \texttt{k+Geo+Pred} across $\bar{k} \in [4, 5.2]$. \textbf{(b)} On zero-shot OOD MATH-500, \texttt{k+Geo+Pred+Spectral} and \texttt{k+Spectral} both reach 51.0\% ($\bar{k}{\approx}3.34$--$3.45$), outperforming every fixed depth ($k{=}3$: 48.6\%, $k{=}4$: 47.2\%, $k{=}8$: 40.0\%) and Ouro's native gate (50.2\%).}
+  \label{fig:controller}
+\end{figure}
+
+\paragraph{Stopping early yields large compute and accuracy savings, but modest spectral separation.}
+Relative to $k{=}8$, early stopping recovers $+8.4$ to $+9.4$ pp on GSM8K and $+10.2$ to $+11.0$ pp on MATH-500 while cutting average recurrent depth by ${\sim}58\%$. On GSM8K, Ouro's native exit gate achieves the highest overall accuracy (81.8\% at $\bar{k}{=}3.37$), while \texttt{k+Spectral} visibly improves upon fixed depths and \texttt{k+Geo+Pred} across $\bar{k} \in [4, 5.2]$. On zero-shot OOD MATH-500, the full spectral controller reaches 51.0\% at $\bar{k}{=}3.34$ ($+2.4$ pp over best fixed depth $k{=}3$, $+3.8$ pp over default $k{=}4$, $+0.8$ pp over Ouro's exit gate), though within $+0.4$ pp of \texttt{k+Geo+Pred} (50.6\%). Moreover, all controllers remain ${\sim}10$--$13$ pp below the oracle ceilings (91.0\% and 64.0\%), reflecting the modest single-step discrimination ($0.56$--$0.62$ AUROC).
+
+% =============================================================================
+\section{Discussion: Why Do Spectral Features Add Little Beyond Simpler Signals?}
+\label{sec:discussion}
+% =============================================================================
+
+Our controlled negative result is scientifically informative because it pinpoints \emph{why} SVD spectral summaries of answer-span updates provide limited incremental value for full-rollout CoT monitoring:
+
+\begin{enumerate}
+  \item \textbf{Autoregressive rollout divergence masks tail-span instability.} On GSM8K ($k{\ge}4$), average top-1 token confidence across the trailing 16 answer-span tokens is $95.4\%$ right before a harmful transition vs.\ $96.0\%$ before a safe one. Once \texttt{Ouro-1.4B} has completed a fluent CoT derivation at depth $k$, the final answer tokens are locally high-confidence; yet at depth $k{+}1$, the model executes an independent autoregressive rollout where a minor latent perturbation on an early intermediate step can branch into a different arithmetic error. Consequently, tail-span features of rollout $k$ carry an inherently bounded signal about rollout $k{+}1$---consistent with \citet{guo2026rightdirection}, who report AUROC $0.29$--$0.58$ for generic state-change diagnostics even in the simpler teacher-forced setting.
+  \item \textbf{Collinearity and variance trade-off on harder math.} On MATH-500 ($k{\ge}4$), update norm and output uncertainty ($H(p_k)$, $D_{\mathrm{KL}}$) already achieve $0.621$--$0.622$ AUROC. Adding nine correlated SVD features increases estimator variance on finite positive counts ($172$--$232$ harmful transitions), slightly hurting both CV and zero-shot OOD AUROC relative to \texttt{k+Geo+Pred}.
+  \item \textbf{Why Ouro's native gate succeeds on GSM8K yet fails on MATH-500.} Ouro's Stage~II exit gate was trained to predict token-level cross-entropy improvement within $k \le 4$~\citep{zhu2026ouro}. On GSM8K, stopping confident solutions near $k{=}3$--$4$ works well (81.8\% controller accuracy); on MATH-500 extrapolation ($k{\ge}4$), however, the gate's discrimination drops to $0.498$ AUROC while explicit geometric/prediction probes retain $0.621$ AUROC ($p{=}0.0005$).
+  \item \textbf{Why OOD controllers gain $+2.4$ pp on MATH-500 despite modest $y_k{=}1$ AUROC.} During offline stopping, risk scores act on \emph{all} questions ($y_k{=}0$ and $y_k{=}1$). Stopping already-settled problems at $k{=}3$ while allowing unsettled problems one additional iteration to $k{=}4$ exploits the asymmetry between early recoveries ($3{\to}4$: 35 recoveries) and late degradations ($4{\to}8$: 172 harmful updates), producing genuine end-to-end gains even with moderate harmful-update AUROC.
+\end{enumerate}
+
+% =============================================================================
+\section{Limitations and Future Work}
+\label{sec:limitations}
+% =============================================================================
+
+Our conclusions are scoped to four explicit boundaries: (i) we evaluate a single base LoopLM (\texttt{Ouro-1.4B}) under greedy 4-shot decoding; larger checkpoints (\texttt{Ouro-2.6B}) and RL-trained reasoning variants (\texttt{Ouro-1.4B-Thinking}) may exhibit distinct spectral regimes; (ii) we extract features over the trailing $m{=}16$ answer-span tokens of free-form CoT rollouts rather than prompt-boundary tokens, mid-CoT arithmetic branching tokens, or fixed-prefix next-token flips; (iii) our spectral features use SVD of observed update matrices $U_k$ rather than explicit local Jacobian spectra $\rho(J(z_k))$~\citep{yang2026stars} or directional curvature $\phi''(0)$~\citep{guo2026rightdirection}; and (iv) our stopping controller is simulated offline without online target-domain threshold recalibration. A natural next experiment is contrasting free-form CoT rollout flips against fixed-prefix single-token flips on the exact same saved trajectories to cleanly decouple autoregressive branching noise from local latent instability.
+
+% =============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% =============================================================================
+
+We conducted a rigorous, zero-leakage evaluation of whether training-free spectral features of hidden-state updates predict harmful reasoning transitions in \texttt{Ouro-1.4B} across 1,000 math problems (GSM8K and MATH-500) and depths $k{=}1{\dots}8$. While depth extrapolation causes severe, consistent degradation ($-8.2$ to $-8.6$ pp from $k{=}3$ to $k{=}8$), we find that \textbf{SVD spectral features of answer-span updates do not reliably outperform simpler depth-controlled geometric and prediction features}: a small gain on GSM8K extrapolation ($k{\ge}4$, $\Delta\text{AUROC}{=}{+}0.021$, $p{=}0.042$) fails to replicate on MATH-500 or under zero-shot OOD transfer. Instead, simpler geometric and prediction diagnostics significantly outperform Ouro's native exit gate on hard-math extrapolation ($0.621$ vs.\ $0.498$ AUROC, $p{=}0.0005$), and lightweight early-stopping controllers trained solely on GSM8K transfer zero-shot to beat every fixed depth on MATH-500 (51.0\% vs.\ 48.6\% at $k{=}3$ and 40.0\% at $k{=}8$).
+
+\paragraph{Reproducibility Statement.}
+All model-hooking, feature-extraction, grading, grouped cross-validation, paired cluster-bootstrap, controller simulation, and figure-generation code is released at \url{https://github.com/umairs5/atml-project}. All runs pin \texttt{transformers==4.54.1}, random seed 42, greedy decoding (\texttt{do\_sample=False}), and native \texttt{bfloat16} inference with FP32 feature computation.
+
+% =============================================================================
+\bibliographystyle{plainnat}
+\bibliography{references}
+% =============================================================================
+
+\appendix
+
+\section{Implementation Details and Feature Inventory}
+\label{app:features}
+
+\paragraph{Model Hooking and Cache Parity.}
+Inspecting \texttt{OuroModel.forward} reveals a shared 24-layer loop indexed by \texttt{current\_ut} $\in \{0,\dots,\texttt{total\_ut\_steps}-1\}$ that applies \texttt{self.norm} at each iteration and returns a 3-tuple \texttt{(BaseModelOutputWithPast, hidden\_states\_list, gate\_list)}. We capture $z_0$ via a forward hook on \texttt{embed\_tokens} and extract $z_1,\dots,z_k$ directly from \texttt{hidden\_states\_list} (cross-checked against \texttt{norm} hook counts). Because \texttt{transformers==4.54.1} defines \texttt{DynamicCache.key\_cache} as a read-only property, we apply a minimal runtime setter and \texttt{get\_mask\_sizes} compatibility patch to \texttt{UniversalTransformerCache} and verify exact token-ID parity (\texttt{EXACT MATCH = True}) between batched left-padded \texttt{use\_cache=True} generation and unpadded \texttt{use\_cache=False} decoding. To prevent CUDA allocator fragmentation at high depths on 24~GB L4 GPUs, we enable \texttt{PYTORCH\_CUDA\_ALLOC\_CONF=expandable\_segments:True} and use batch size 8 for $k \le 5$ and 4 for $k \ge 6$.
+
+\paragraph{Feature Schema.}
+All 7,000 transition rows contain zero missing values for $k \ge 2$ across all 27 core diagnostic features (28 with depth $k$):
+\begin{itemize}
+  \item \textbf{Geometric (8):} \texttt{geo\_update\_norm}, \texttt{geo\_rel\_update\_norm}, \texttt{geo\_state\_cosine}, \texttt{geo\_update\_alignment} (span-mean and \texttt{\_last} variants).
+  \item \textbf{Prediction (10):} \texttt{pred\_top1\_conf}, \texttt{pred\_margin}, \texttt{pred\_entropy}, \texttt{pred\_kl\_div}, \texttt{pred\_argmax\_flip} (span-mean and \texttt{\_last} variants).
+  \item \textbf{Spectral (9):} Temporal window ($w{=}4$): \texttt{spec\_temp\_entropy}, \texttt{spec\_temp\_eff\_rank}, \texttt{spec\_temp\_top1\_energy} (span-mean and \texttt{\_last}). Token window ($m{=}16$): \texttt{spec\_tok\_entropy}, \texttt{spec\_tok\_eff\_rank}, \texttt{spec\_tok\_top1\_energy}.
+  \item \textbf{Control \& Auxiliary:} Depth \texttt{k} and Ouro's native \texttt{ouro\_gate\_logit\_k}.
+\end{itemize}
+
+\section{Additional Ablation, Univariate, and OOD Results}
+\label{app:full_tables}
+
+\begin{table}[h]
+\centering
+\caption{\textbf{Complete \texttt{logreg\_l2}, \texttt{gbdt}, and \texttt{mlp} AUROC summary on $k{\ge}2$ across all four evaluation splits.} All values report out-of-fold or zero-shot AUROC with 95\% question-cluster bootstrap intervals ($B{=}2{,}000$).}
+\label{tab:app_all_models}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llcccc}
+\toprule
+\textbf{Model} & \textbf{Feature Set} & \textbf{GSM8K CV ($k{\ge}2$)} & \textbf{MATH-500 CV ($k{\ge}2$)} & \textbf{GSM$\to$MATH ($k{\ge}2$)} & \textbf{MATH$\to$GSM ($k{\ge}2$)} \\
+\midrule
+\multirow{5}{*}{\texttt{logreg\_l2}}
+ & \texttt{depth\_only} & 0.565 [0.518, 0.609] & \textbf{0.552} [0.515, 0.587] & 0.560 [0.525, 0.596] & \textbf{0.581} [0.536, 0.624] \\
+ & \texttt{k\_plus\_ouro\_gate} & 0.564 [0.517, 0.609] & 0.539 [0.502, 0.576] & 0.562 [0.527, 0.597] & 0.566 [0.521, 0.609] \\
+ & \texttt{k\_plus\_geo\_pred} & 0.571 [0.521, 0.621] & 0.544 [0.504, 0.583] & \textbf{0.562} [0.520, 0.601] & 0.544 [0.496, 0.589] \\
+ & \texttt{k\_plus\_spec} & \textbf{0.572} [0.527, 0.618] & 0.536 [0.499, 0.571] & 0.541 [0.502, 0.579] & 0.520 [0.473, 0.566] \\
+ & \texttt{k\_plus\_geo\_pred\_spec} & 0.563 [0.514, 0.611] & 0.540 [0.501, 0.577] & 0.542 [0.502, 0.581] & 0.529 [0.480, 0.574] \\
+\midrule
+\multirow{5}{*}{\texttt{gbdt}}
+ & \texttt{depth\_only} & \textbf{0.561} [0.515, 0.608] & 0.522 [0.482, 0.560] & 0.563 [0.526, 0.598] & \textbf{0.583} [0.538, 0.629] \\
+ & \texttt{k\_plus\_ouro\_gate} & 0.557 [0.505, 0.606] & 0.539 [0.500, 0.576] & \textbf{0.566} [0.530, 0.603] & 0.563 [0.518, 0.609] \\
+ & \texttt{k\_plus\_geo\_pred} & 0.541 [0.493, 0.590] & \textbf{0.606} [0.562, 0.648] & 0.530 [0.493, 0.565] & 0.551 [0.500, 0.600] \\
+ & \texttt{k\_plus\_spec} & 0.543 [0.495, 0.593] & 0.522 [0.482, 0.562] & 0.509 [0.470, 0.550] & 0.502 [0.456, 0.547] \\
+ & \texttt{k\_plus\_geo\_pred\_spec} & 0.555 [0.510, 0.600] & 0.582 [0.540, 0.624] & 0.505 [0.467, 0.541] & 0.555 [0.503, 0.606] \\
+\midrule
+\multirow{5}{*}{\texttt{mlp}}
+ & \texttt{depth\_only} & 0.483 [0.432, 0.534] & 0.467 [0.426, 0.510] & \textbf{0.560} [0.525, 0.596] & \textbf{0.581} [0.536, 0.624] \\
+ & \texttt{k\_plus\_ouro\_gate} & 0.503 [0.458, 0.547] & 0.531 [0.490, 0.568] & 0.482 [0.443, 0.519] & 0.449 [0.402, 0.499] \\
+ & \texttt{k\_plus\_geo\_pred} & \textbf{0.538} [0.490, 0.585] & \textbf{0.575} [0.536, 0.615] & 0.511 [0.473, 0.550] & 0.516 [0.473, 0.558] \\
+ & \texttt{k\_plus\_spec} & 0.515 [0.470, 0.561] & 0.541 [0.501, 0.584] & 0.542 [0.504, 0.580] & 0.455 [0.410, 0.499] \\
+ & \texttt{k\_plus\_geo\_pred\_spec} & 0.515 [0.471, 0.560] & 0.529 [0.487, 0.571] & 0.508 [0.464, 0.550] & 0.538 [0.496, 0.581] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{\textbf{Top 10 univariate diagnostics on GSM8K ($k{\ge}4$, $n{=}1{,}551$, 117 harmful).} Ranked by $|\text{AUROC} - 0.5|$ alongside harmful/safe group means and standardized Cohen's $d$.}
+\label{tab:app_univariate}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Feature} & \textbf{Harmful Mean} & \textbf{Safe Mean} & \textbf{Cohen's $d$} & \textbf{AUROC} & \textbf{$|\text{AUROC}{-}0.5|$} \\
+\midrule
+\texttt{k} (depth) & 5.778 & 5.459 & $+0.282$ & 0.580 & 0.080 \\
+\texttt{ouro\_gate\_logit\_k} & $-0.083$ & $-0.064$ & $-0.263$ & 0.431 & 0.069 \\
+\texttt{spec\_temp\_top1\_energy} & 0.518 & 0.548 & $-0.204$ & 0.432 & 0.068 \\
+\texttt{pred\_kl\_div} & 0.0075 & 0.0053 & $+0.193$ & 0.566 & 0.066 \\
+\texttt{pred\_entropy} & 0.155 & 0.133 & $+0.224$ & 0.558 & 0.058 \\
+\texttt{spec\_temp\_eff\_rank} & 3.219 & 3.108 & $+0.178$ & 0.554 & 0.054 \\
+\texttt{spec\_temp\_entropy} & 1.149 & 1.109 & $+0.180$ & 0.554 & 0.054 \\
+\texttt{pred\_top1\_conf} & 0.954 & 0.960 & $-0.195$ & 0.453 & 0.047 \\
+\texttt{geo\_state\_cosine} & 0.959 & 0.957 & $+0.088$ & 0.542 & 0.042 \\
+\texttt{geo\_rel\_update\_norm\_last} & 0.283 & 0.295 & $-0.105$ & 0.458 & 0.042 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_ablation_auroc_logreg_l2.pdf}\\[0.5em]
+  \includegraphics[width=\textwidth]{figures/fig2b_ablation_auroc_kge4_gbdt.pdf}
+  \caption{\textbf{Supplementary ablation views.} \textbf{Top:} Full $k{\ge}2$ ablation AUROCs for \texttt{logreg\_l2}. \textbf{Bottom:} Nonlinear \texttt{gbdt} ablations in the unconfounded $k{\ge}4$ regime, showing temporal spectral peaking at $0.621$ on GSM8K while \texttt{k+Pred} ($0.622$) and \texttt{k+Geo+Pred} ($0.612$) lead on MATH-500.}
+  \label{fig:app_ablations}
+\end{figure}
+
+\end{document}
