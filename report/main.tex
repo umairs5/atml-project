@@ -182,9 +182,9 @@ From per-step next-token distributions $p_{k,t}$ and $p_{k-1,t}$: top-1 confiden
 \paragraph{Group 3: Spectral Features (9 core features).}
 Given a 2D update matrix $U \in \mathbb{R}^{r \times d}$ with singular values $\sigma_1 \ge \dots \ge \sigma_{\min(r,d)} \ge 0$, we define normalized variance shares (eigenvalues of $U U^\top / \|U\|_F^2$):
 \begin{equation}
-  \pi_i = \frac{\sigma_i^2}{\sum_j \sigma_j^2}, \quad
-  H_{\mathrm{spec}}(U) = -\sum_{\pi_i > 0} \pi_i \log \pi_i, \quad
-  \mathrm{erank}(U) = \exp\!\left(H_{\mathrm{spec}}(U)\right), \quad
+  \pi_i = \frac{\sigma_i^2}{\sum_j \sigma_j^2},\;\;
+  H_{\mathrm{spec}}(U) = -\sum_{\pi_i > 0} \pi_i \log \pi_i,\;\;
+  \mathrm{erank}(U) = \exp(H_{\mathrm{spec}}(U)),\;\;
   \rho_1(U) = \pi_1.
 \end{equation}
 This variance-normalized effective rank parallels the $\ell_1$-normalized effective rank of \citet{roy2007effective}, lying in $[1, \min(r,d)]$ and measuring whether latent updates concentrate along a single dominant direction ($\rho_1 \to 1$, $\mathrm{erank} \to 1$) or diffuse across multiple orthogonal directions ($\mathrm{erank} \to r$). We evaluate $(H_{\mathrm{spec}}, \mathrm{erank}, \rho_1)$ on two complementary update matrices:
@@ -433,6 +433,7 @@ We conducted a rigorous, zero-leakage evaluation of whether training-free spectr
 All model-hooking, feature-extraction, grading, grouped cross-validation, paired cluster-bootstrap, controller simulation, and figure-generation code is released at \url{https://github.com/umairs5/atml-project}. All runs pin \texttt{transformers==4.54.1}, random seed 42, greedy decoding (\texttt{do\_sample=False}), and native \texttt{bfloat16} inference with FP32 feature computation.
 
 % =============================================================================
+\clearpage
 \bibliographystyle{plainnat}
 \bibliography{references}
 % =============================================================================
